@@ -26,3 +26,13 @@
 - Do not send secrets, credentials, private keys, cookies, personal tokens, or sensitive private content to the ECNU worker. If such content is necessary, keep that step in the main agent.
 - Keep architecture, security, authentication, destructive actions, purchases, external messages, high-stakes conclusions, and final quality review with the main agent.
 - Treat worker output as supporting evidence rather than authority. Independently verify uncertain, current, safety-critical, or high-impact claims before relying on them.
+
+# Daily app delivery
+
+- After macOS changes pass focused validation and, when relevant, native UI review, the primary agent commits and pushes the completed changes to `origin/main`.
+- The same change set goes up as a GitHub development prerelease: the verified, stable-locally-signed `FFF.app` ZIP, its SHA-256, and source commit/architecture metadata, under a unique `dev-<timestamp>-<shortsha>` tag. This personal development build is not Apple-notarized; the existing Developer-ID/Sparkle release workflow stays separate.
+- Update the existing Mac mini through its configured SSH alias `macmini` to the same pushed commit. Each Mac keeps its own existing signer and unchanged `FFFCredentialBroker`: never transfer private keys, and never overwrite mini with a differently signed binary.
+- If the mini checkout is dirty, build it in an isolated detached worktree and preserve unrelated changes there.
+- Before replacing anything, back up the old app, verify signatures, bundle ID, designated requirement and an identical broker, then run the installed `--share-selftest` and confirm the launched app path.
+- If mini is unreachable or its signing identity is missing, report that step incomplete truthfully and retain the prior app.
+- The primary agent performs all commits, uploads, signing, installation and remote actions; workers only implement and test. Use no certificate IDs or host IPs in the repository.

@@ -90,22 +90,12 @@ private struct PulseShareCardFooter: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(AppBrand.name)
                     .font(.system(size: 15, weight: .bold))
-                Text("Your market, at a glance.")
+                Text("操所有人！")
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
             }
 
             Spacer(minLength: 12)
-
-            Text("pulseticker.app")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.tint)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(
-                    Color.accentColor.opacity(0.1),
-                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                )
         }
         .padding(.horizontal, 30)
         .padding(.top, 14)

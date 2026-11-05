@@ -98,7 +98,7 @@ MCP 是可选的本机 loopback 接口，需显式开启并使用钥匙串中的
 
 ## 发布与上游
 
-现有[发布入口](.github/workflows/release.yml)和[签名发布流程](.github/workflows/release-macos.yml)是单独的人工流程。测试/重构不会自动触发签名发布或上传。
+日常验证通过的改动会提交并推送到 `origin/main`，同时上传一个 GitHub 开发预发布，并让 Mac mini 更新到同一提交；每台设备各自保留自己的签名身份。正式的公证与 Sparkle 发布仍是原有的[发布入口](.github/workflows/release.yml)和[签名发布流程](.github/workflows/release-macos.yml)，与日常开发预发布相互独立。
 
 感谢上游 Pulse 的市场数据、图表和 macOS 基础实现。上游产品、下载与支持渠道属于上游项目，本仓库的 FFF 改动**不应**被当作其商业版本承诺。
 
