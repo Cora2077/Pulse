@@ -60,6 +60,7 @@ enum TradeSide: Hashable {
 
 enum PositionReturnRoute: Hashable {
     case list
+    case intradayT(UUID, IntradayTLeg?)
     case detail(SymbolID)
     /// The cross-symbol plan overview. The plan editor is reachable from it,
     /// and coming back from an edit has to land on the overview rather than
@@ -68,7 +69,7 @@ enum PositionReturnRoute: Hashable {
 
     var popoverRoute: PopoverRoute {
         switch self {
-        case .list:
+        case .list, .intradayT:
             .list
         case .detail(let symbol):
             .detail(symbol)
@@ -586,6 +587,8 @@ struct PopoverRootView: View {
             .list
         case .position(_, let returnRoute):
             returnRoute.popoverRoute
+        case .trade(_, _, .intradayT), .transactions(_, .intradayT):
+            .list
         case .trade(let symbol, _, let returnRoute),
              .transactions(let symbol, let returnRoute),
              .calibrate(let symbol, let returnRoute):
@@ -646,6 +649,7 @@ struct PopoverRootView: View {
         case .list:
             // The search panel needs room for results/recents regardless of list size.
             if searchSession.isActive { return Self.searchHeight }
+            if appState.intradayT.isVisible { return Self.maxHeight }
             let content = listChromeHeight + CGFloat(appState.sharedWatchlist.items.count) * Self.listRowHeight
             let minimum = appState.sharedWatchlist.items.isEmpty ? Self.minHeight : Self.minListHeight
             return min(max(content, minimum), Self.maxHeight)

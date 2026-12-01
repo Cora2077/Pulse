@@ -1,0 +1,125 @@
+#if DEBUG
+import AppKit
+import PulseCore
+import SwiftUI
+
+@MainActor
+enum IntradayTBoardSelfTest {
+    static func run() throws {
+        let state = AppState()
+        let board = state.intradayT
+        let watchlist = state.watchlist
+        let account = watchlist.activeBrokerageAccountID
+        let stock = SymbolID(market: .sz, code: "002001")
+        let etf = SymbolID(market: .sh, code: "510001")
+        let now = try require(ISO8601DateFormatter().date(from: "2026-11-30T02:30:00Z"), "fixture date")
+        let groupID = try require(watchlist.selectedGroup?.id, "fixture group")
+        watchlist.add(SymbolInfo(symbol: stock, name: "示例股票 A", type: .equity), to: groupID)
+        watchlist.add(SymbolInfo(symbol: etf, name: "示例 ETF B", type: .etf), to: groupID)
+
+        let estimatedFees = IntradayTFees(commissionRate: 0, minimumCommission: 5, sellTaxRate: 0, transferRate: 0)
+        try board.setFees(estimatedFees, account: account, kind: .stock)
+        try board.setFees(estimatedFees, account: account, kind: .etf)
+        try board.add(account: account, symbol: stock, direction: .reverse, firstPrice: 10.2, quantity: 400, date: now)
+        let recordID = try require(board.expandedID, "new row focuses in its account")
+        var record = try require(board.records(for: account).first, "new record")
+        record.targetPrice = Decimal(string: "10.05")
+        record.targetNet = 50
+        try board.update(record)
+        var quote = Quote(symbol: stock, price: 10.1, previousClose: 10.15, timestamp: now, marketState: .regular)
+        var result = board.snapshot(for: record, quote: quote, now: now)
+        try expect(result.quoteStatus == .live && result.estimatedNet == 30, "live pre-fee and post-fee result")
+        try expect(result.breakEven == Decimal(string: "10.17") && result.targetExitPrice == Decimal(string: "10.05"), "target reverse solver")
+        quote.timestamp = now.addingTimeInterval(-121)
+        result = board.snapshot(for: record, quote: quote, now: now)
+        try expect(result.quoteStatus == .stale && result.estimatedNet == nil && result.netAtTarget == 50, "stale quote retains manual scenario")
+        quote.timestamp = now.addingTimeInterval(1)
+        try expect(board.snapshot(for: record, quote: quote, now: now).quoteStatus == .stale, "future quote cannot drive the estimate")
+
+        let first = PositionTransaction(kind: .sell, price: 10.2, quantity: 400, date: now, fee: 5)
+        let partial = PositionTransaction(kind: .buy, price: 10.1, quantity: 200, date: now, fee: 3)
+        let final = PositionTransaction(kind: .buy, price: 10.05, quantity: 200, date: now, fee: 2)
+        watchlist.addTransaction(stock, PositionTransaction(kind: .buy, price: 9, quantity: 1_000,
+            date: now.addingTimeInterval(-86400), fee: 5))
+        for fill in [first, partial, final] { watchlist.addTransaction(stock, fill) }
+        try board.link(first.id, to: record, leg: .first)
+        board.linkRecorded(partial, to: record.id, leg: .second, account: account)
+        try expect(board.recordedFillNotice == nil, "recorded fill links on return from entry")
+        record = try require(board.records(for: account).first, "partially paired record")
+        result = board.snapshot(for: record, quote: nil, now: now)
+        try expect(result.pairedQuantity == 200 && result.openQuantity == 200
+            && result.realizedTodayNet == Decimal(string: "14.50"), "partial quantity and actual fees")
+        do {
+            try board.link(partial.id, to: record, leg: .second)
+            throw Check.failed("duplicate fill reuse")
+        } catch IntradayTBoardStore.Failure.conflictingFill { }
+        try board.link(final.id, to: record, leg: .second)
+        record = try require(board.records(for: account).first, "completed record")
+        result = board.snapshot(for: record, quote: nil, now: now)
+        try expect(result.pairedQuantity == 400 && result.openQuantity == 0 && result.realizedNet == 40, "two actual outgoing fills")
+        var unverified = final
+        unverified.fee = nil
+        _ = try watchlist.updateTransaction(stock, unverified).get()
+        result = board.snapshot(for: record, quote: nil, now: now)
+        try expect(result.pendingFeeFillsToday == 1 && result.realizedTodayNet == Decimal(string: "14.50"), "fees pending are excluded and counted")
+        _ = try watchlist.deleteTransaction(stock, id: final.id).get()
+        try expect(board.snapshot(for: record, quote: nil, now: now).needsReview, "deleted fill invalidates pairing")
+        try board.unlink(final.id, from: record, leg: .second)
+
+        try board.add(account: account, symbol: etf, direction: .forward,
+                      firstPrice: try require(Decimal(string: "1.015"), "ETF price"), quantity: 1_000, date: now)
+        let other = try require(BrokerageAccountID.allCases.first { $0 != account }, "alternate account")
+        try expect(board.records(for: other).isEmpty && board.fees(for: other, kind: .stock) == nil, "account isolation")
+        let defaults = try require(UserDefaults(suiteName: MainWindowDemo.userDefaultsSuite), "isolated defaults")
+        let reopened = IntradayTBoardStore(defaults: defaults, watchlist: watchlist, shared: state.sharedWatchlist)
+        try expect(reopened.records(for: account) == board.records(for: account), "persisted records")
+        try expect(reopened.fees(for: account, kind: .etf) == estimatedFees, "persisted fees")
+
+        board.isVisible = true
+        board.showsCompleted = false
+        board.expandedID = recordID
+        quote.timestamp = .now
+        state.market.apply(quotes: [quote, Quote(symbol: etf, price: 1.030, previousClose: 1.032, timestamp: .now)])
+        if CommandLine.arguments.contains("--export-render-base64") {
+            try render(state: state, scheme: .light, name: "t-board-light.png")
+            try render(state: state, scheme: .dark, name: "t-board-dark.png")
+        }
+    }
+
+    private enum Check: Error { case failed(String) }
+
+    private static func expect(_ condition: Bool, _ message: String) throws {
+        guard condition else { throw Check.failed(message) }
+    }
+
+    private static func require<T>(_ value: T?, _ message: String) throws -> T {
+        guard let value else { throw Check.failed(message) }
+        return value
+    }
+
+    private static func render(state: AppState, scheme: ColorScheme, name: String) throws {
+        let root = PopoverRootView()
+            .environment(state)
+            .environment(\.pulseHost, .menuBar)
+            .environment(\.colorScheme, scheme)
+            .frame(width: 340, height: 620)
+            .background(Color(nsColor: .windowBackgroundColor))
+        let view = NSHostingView(rootView: root)
+        view.frame = NSRect(x: 0, y: 0, width: 340, height: 620)
+        let window = NSWindow(contentRect: view.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+        view.appearance = window.appearance
+        window.contentView = view
+        window.setFrameOrigin(NSPoint(x: -20_000, y: -20_000))
+        window.orderBack(nil)
+        defer { window.orderOut(nil) }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        view.layoutSubtreeIfNeeded()
+        let bitmap = try require(view.bitmapImageRepForCachingDisplay(in: view.bounds), "native bitmap")
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        let png = try require(bitmap.representation(using: .png, properties: [:]), "native PNG")
+        print("PULSE_RENDER_BASE64 \(name) \(png.base64EncodedString())")
+    }
+}
+#endif

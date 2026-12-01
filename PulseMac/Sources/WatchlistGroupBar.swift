@@ -9,6 +9,7 @@ struct WatchlistGroupBar: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let isDisabled: Bool
+    var showsSelection = true
     let onSelect: (UUID) -> Void
 
     @State private var isCreating = false
@@ -32,7 +33,7 @@ struct WatchlistGroupBar: View {
                         } else {
                             WatchlistGroupTab(
                                 name: group.name,
-                                isSelected: appState.sharedWatchlist.selectedGroupID == group.id,
+                                isSelected: showsSelection && appState.sharedWatchlist.selectedGroupID == group.id,
                                 shortcutNumber: index < 9 ? index + 1 : nil
                             ) { pointerInitiated in
                                 shouldAnimateNextSelectionScroll =

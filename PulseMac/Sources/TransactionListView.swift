@@ -19,6 +19,11 @@ struct TransactionListView: View {
         appState.watchlist.tradeHistory(for: symbol)
     }
 
+    private var backRoute: PopoverRoute {
+        if case .intradayT = returnRoute { return .list }
+        return .position(symbol, returnRoute)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             header
@@ -51,14 +56,14 @@ struct TransactionListView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onChange(of: entries.isEmpty) { _, isEmpty in
             // Deleting the last entry leaves nothing to show here.
-            if isEmpty { route = .position(symbol, returnRoute) }
+            if isEmpty { route = backRoute }
         }
     }
 
     private var header: some View {
         HStack(spacing: 8) {
             IconButton(systemName: "chevron.left", help: PulseLocalization.localizedString("action.backHelp")) {
-                route = .position(symbol, returnRoute)
+                route = backRoute
             }
             HStack(spacing: 6) {
                 Text(PulseLocalization.localizedString("transaction.logTitle"))

@@ -82,8 +82,15 @@ struct WatchlistView: View {
 
             ZStack {
                 baseContent
-                    .opacity(searchSession.isActive ? 0 : 1)
-                    .allowsHitTesting(!searchSession.isActive)
+                    .opacity(searchSession.isActive || appState.intradayT.isVisible ? 0 : 1)
+                    .allowsHitTesting(!searchSession.isActive && !appState.intradayT.isVisible)
+                    .accessibilityHidden(searchSession.isActive || appState.intradayT.isVisible)
+                if appState.intradayT.isVisible {
+                    IntradayTBoardView(route: $route)
+                        .opacity(searchSession.isActive ? 0 : 1)
+                        .allowsHitTesting(!searchSession.isActive)
+                        .accessibilityHidden(searchSession.isActive)
+                }
                 // Focusing the field is entering search: an empty query shows recent
                 // queries (or a hint) and typing swaps them for live results.
                 searchEmptyPanel
@@ -129,6 +136,19 @@ struct WatchlistView: View {
             }
         }
         .onAppear { maybeStartTour() }
+        .task(id: tBoardQuoteInterests) {
+            let symbols = tBoardQuoteInterests
+            let controller = appState.detailMarketData
+            await withTaskGroup(of: Void.self) { tasks in
+                for symbol in symbols {
+                    tasks.addTask { await controller.run(symbol: symbol) }
+                }
+            }
+        }
+        .onChange(of: appState.watchlist.activeBrokerageAccountID) { _, _ in
+            appState.intradayT.expandedID = nil
+            appState.intradayT.cancelAdding()
+        }
         // Only the host currently carrying the tour may pause it: the panel
         // closing must not interrupt a bubble shown in the pinned window.
         .onDisappear {
@@ -164,6 +184,15 @@ struct WatchlistView: View {
         // pin next); by then the route is already back on the list, so that
         // route change alone would have checked too early.
         .onChange(of: appState.onboarding.tourResumeStep) { _, _ in maybeStartTour() }
+    }
+
+    private var tBoardQuoteSymbols: Set<SymbolID> {
+        guard appState.intradayT.isVisible, route == .list else { return [] }
+        return Set(appState.intradayT.records(for: appState.watchlist.activeBrokerageAccountID).map(\.symbol))
+    }
+
+    private var tBoardQuoteInterests: Set<SymbolID> {
+        tBoardQuoteSymbols.subtracting(appState.watchlist.symbols)
     }
 
     @ViewBuilder
@@ -458,7 +487,29 @@ struct WatchlistView: View {
                     shareFeedbackOverlay
                 }
             }
-            WatchlistGroupBar(isDisabled: isReordering, onSelect: selectGroup)
+            HStack(spacing: 6) {
+                WatchlistGroupBar(isDisabled: isReordering, showsSelection: !appState.intradayT.isVisible, onSelect: selectGroup)
+                    .frame(maxWidth: .infinity)
+                Divider().frame(height: 15)
+                Button {
+                    exitSearch()
+                    appState.intradayT.isVisible = true
+                    if isTourHost { appState.onboarding.pauseTour() }
+                } label: {
+                    Text(MainWorkspacePage.copy("做 T", "T Board"))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(appState.intradayT.isVisible ? Color.accentColor : Color.secondary)
+                        .padding(.horizontal, 8)
+                        .frame(height: 22)
+                        .background(appState.intradayT.isVisible ? Color.accentColor.opacity(0.13) : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 6))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.pressable)
+                .accessibilityAddTraits(appState.intradayT.isVisible ? .isSelected : [])
+                .disabled(isReordering)
+                .fixedSize()
+            }
             if searchSession.isActive {
                 searchField
             }
@@ -630,6 +681,7 @@ struct WatchlistView: View {
               appState.onboarding.activeTourStep == nil,
               tourAnchorAvailable,
               !searchSession.isActive,
+              !appState.intradayT.isVisible,
               !isReordering,
               route == .list else { return }
         Task { @MainActor in
@@ -639,6 +691,7 @@ struct WatchlistView: View {
                   appState.onboarding.activeTourStep == nil,
                   tourAnchorAvailable,
                   !searchSession.isActive,
+                  !appState.intradayT.isVisible,
                   !isReordering,
                   route == .list else { return }
             appState.onboarding.beginTourIfNeeded()
@@ -676,6 +729,11 @@ struct WatchlistView: View {
     }
 
     private func selectGroup(_ id: UUID) {
+        if appState.intradayT.isVisible {
+            appState.intradayT.isVisible = false
+            exitSearch()
+            maybeStartTour()
+        }
         guard appState.sharedWatchlist.selectedGroupID != id else { return }
         exitSearch()
         isReordering = false
@@ -837,6 +895,14 @@ struct WatchlistView: View {
                 .controlSize(.small)
                 .padding(.trailing, 12)
                 .padding(.bottom, 4)
+            } else if appState.intradayT.isVisible {
+                if let quote = tBoardQuoteSymbols.compactMap({ appState.market.quote(for: $0) }).max(by: { $0.timestamp < $1.timestamp }) {
+                    Text(appState.quoteMarketTimeText(for: quote))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .padding(.trailing, 12)
+                        .padding(.bottom, 4)
+                }
             } else {
                 planEntryChip
             }
@@ -1382,6 +1448,12 @@ struct WatchlistView: View {
                                         ))
                                     }
                                     route = .position(item.symbol, .list)
+                                }
+                            }
+                            if appState.intradayT.security(for: item) != nil {
+                                Button(MainWorkspacePage.copy("加入做 T", "Add to T Board")) {
+                                    appState.intradayT.open(item.symbol, account: appState.watchlist.activeBrokerageAccountID)
+                                    if isTourHost { appState.onboarding.pauseTour() }
                                 }
                             }
                             Menu(PulseLocalization.localizedString("watchlist.group.membership")) {

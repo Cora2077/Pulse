@@ -1,0 +1,408 @@
+import Foundation
+import Observation
+import PulseCore
+
+struct IntradayTAllocation: Codable, Equatable {
+    var fillID: UUID
+    var quantity: Int
+}
+
+struct IntradayTRecord: Codable, Equatable, Identifiable {
+    var id = UUID()
+    var account: BrokerageAccountID
+    var symbol: SymbolID
+    var security: IntradayTSecurity
+    var direction: IntradayTDirection
+    var firstPrice: Decimal
+    var quantity: Int
+    var date: Date
+    var targetPrice: Decimal?
+    var targetNet: Decimal?
+    var lockedPrice: Decimal?
+    var firstFillID: UUID?
+    var secondFills: [IntradayTAllocation] = []
+}
+
+enum IntradayTLeg: Hashable { case first, second }
+enum IntradayTQuoteStatus { case unavailable, stale, reference, live }
+
+struct IntradayTSnapshot {
+    var firstPrice: Decimal
+    var firstDate: Date
+    var openQuantity: Int
+    var pairedQuantity = 0
+    var realizedNet: Decimal?
+    var realizedTodayNet: Decimal?
+    var pendingFeeFillsToday = 0
+    var estimatedNet: Decimal?
+    var estimatedFees: Decimal?
+    var breakEven: Decimal?
+    var targetExitPrice: Decimal?
+    var netAtTarget: Decimal?
+    var quotePrice: Decimal?
+    var quoteStatus: IntradayTQuoteStatus = .unavailable
+    var amountToTarget: Decimal?
+    var needsReview = false
+    var feesPending = false
+}
+
+@MainActor
+@Observable
+final class IntradayTBoardStore {
+    private struct FeeKey: Codable, Hashable {
+        var account: BrokerageAccountID
+        var security: IntradayTSecurity
+    }
+
+    private struct Archive: Codable {
+        var records: [IntradayTRecord] = []
+        var fees: [FeeKey: IntradayTFees] = [:]
+    }
+
+    enum Failure: LocalizedError {
+        case invalidInput, conflictingFill, missingRecord, unreadableArchive
+        var errorDescription: String? {
+            switch self {
+            case .invalidInput: MainWorkspacePage.copy("请检查标的、价格档位、数量和费率。", "Check the symbol, price tick, quantity, and fees.")
+            case .conflictingFill: MainWorkspacePage.copy("成交不匹配、数量不足或已被占用。请核对两侧成交。", "Fill mismatch or insufficient unpaired quantity. Check both fills.")
+            case .missingRecord: MainWorkspacePage.copy("这笔记录已变化，请重新打开。", "This record has changed. Open it again.")
+            case .unreadableArchive: MainWorkspacePage.copy("无法读取本机做 T 记录。", "The local T board records could not be read.")
+            }
+        }
+    }
+
+    private static let key = "pulse.intradayTBoard.v1"
+    private let defaults: UserDefaults
+    private let watchlist: WatchlistStore
+    private let shared: SharedWatchlist
+    private var archive: Archive
+    let archiveIsUnreadable: Bool
+    var isVisible = false
+    var expandedID: UUID?
+    var addSymbol: SymbolID?
+    var isAdding = false
+    var showsCompleted = false
+    var recordedFillNotice: String?
+    var draftDirection: IntradayTDirection = .reverse
+    var draftFirstPrice = ""
+    var draftQuantity = ""
+    var draftDate = Date.now
+
+    init(defaults: UserDefaults, watchlist: WatchlistStore, shared: SharedWatchlist) {
+        self.defaults = defaults
+        self.watchlist = watchlist
+        self.shared = shared
+        if let data = defaults.data(forKey: Self.key) {
+            let decoded = try? JSONDecoder().decode(Archive.self, from: data)
+            archive = decoded ?? Archive()
+            archiveIsUnreadable = decoded == nil
+        } else {
+            archive = Archive()
+            archiveIsUnreadable = false
+        }
+    }
+
+    func records(for account: BrokerageAccountID) -> [IntradayTRecord] {
+        archive.records.filter { $0.account == account }
+    }
+
+    func security(for item: WatchItem) -> IntradayTSecurity? {
+        let code = item.symbol.code
+        guard item.symbol.market.isChinaA, item.supportsPosition,
+              code.utf8.count == 6, code.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+        switch item.resolvedInstrumentType {
+        case .equity: return .stock
+        case .etf: return .etf
+        case nil:
+            // Old self-selected rows may predate instrument metadata. Limit this
+            // fallback to local equity and ETF code ranges.
+            let prefixes = item.symbol.market == .sh ? ["60", "68"] : ["00", "30"]
+            if prefixes.contains(where: { code.hasPrefix($0) }) { return .stock }
+            let etfPrefixes = item.symbol.market == .sh ? ["51", "56", "58"] : ["159"]
+            return etfPrefixes.contains(where: { code.hasPrefix($0) }) ? .etf : nil
+        default: return nil
+        }
+    }
+
+    func candidates(for account: BrokerageAccountID) -> [WatchItem] {
+        let held = watchlist.brokeragePortfolio(for: account).items
+        var seen: Set<SymbolID> = []
+        return (held + shared.allItems).filter { security(for: $0) != nil && seen.insert($0.symbol).inserted }
+    }
+
+    func position(for record: IntradayTRecord) -> WatchItem? {
+        watchlist.draftItem(for: record.symbol, account: record.account)
+    }
+
+    func add(account: BrokerageAccountID, symbol: SymbolID, direction: IntradayTDirection,
+             firstPrice: Decimal, quantity: Int, date: Date) throws {
+        guard let item = candidates(for: account).first(where: { $0.symbol == symbol }),
+              let security = security(for: item), security.ticks(at: firstPrice) != nil,
+              IntradayTCalculation.isQuantity(quantity), date.timeIntervalSince1970.isFinite else { throw Failure.invalidInput }
+        let record = IntradayTRecord(account: account, symbol: symbol, security: security, direction: direction,
+                                    firstPrice: firstPrice, quantity: quantity, date: date)
+        var next = archive
+        next.records.append(record)
+        try save(next)
+        showsCompleted = false
+        expandedID = record.id
+        cancelAdding()
+    }
+
+    func cancelAdding() {
+        isAdding = false
+        addSymbol = nil
+        draftDirection = .reverse
+        draftFirstPrice = ""
+        draftQuantity = ""
+        draftDate = .now
+    }
+
+    func open(_ symbol: SymbolID, account: BrokerageAccountID) {
+        isVisible = true
+        showsCompleted = false
+        if let record = records(for: account).first(where: {
+            $0.symbol == symbol && $0.lockedPrice == nil && $0.secondFills.reduce(0, { $0 + $1.quantity }) < $0.quantity
+        }) {
+            expandedID = record.id
+            cancelAdding()
+        } else {
+            expandedID = nil
+            cancelAdding()
+            addSymbol = symbol
+            isAdding = true
+        }
+    }
+
+    func update(_ record: IntradayTRecord) throws {
+        guard let index = archive.records.firstIndex(where: { $0.id == record.id }) else { throw Failure.missingRecord }
+        let current = archive.records[index]
+        guard [record.targetPrice, record.lockedPrice].allSatisfy({ value in
+            value.map { current.security.ticks(at: $0) != nil } ?? true
+        }), record.targetNet.map({ !$0.isNaN && abs($0) <= 100_000_000_000_000_000 }) ?? true
+        else { throw Failure.invalidInput }
+        var next = archive
+        next.records[index].targetPrice = record.targetPrice
+        next.records[index].targetNet = record.targetNet
+        next.records[index].lockedPrice = record.lockedPrice
+        try save(next)
+    }
+
+    func remove(_ id: UUID) throws {
+        var next = archive
+        next.records.removeAll { $0.id == id }
+        try save(next)
+        if expandedID == id { expandedID = nil }
+    }
+
+    func fees(for account: BrokerageAccountID, kind: IntradayTSecurity) -> IntradayTFees? {
+        archive.fees[FeeKey(account: account, security: kind)]
+    }
+
+    func setFees(_ fees: IntradayTFees?, account: BrokerageAccountID, kind: IntradayTSecurity) throws {
+        guard fees?.isValid ?? true else { throw Failure.invalidInput }
+        var next = archive
+        next.fees[FeeKey(account: account, security: kind)] = fees
+        try save(next)
+    }
+
+    private func save(_ next: Archive) throws {
+        guard !archiveIsUnreadable else { throw Failure.unreadableArchive }
+        defaults.set(try JSONEncoder().encode(next), forKey: Self.key)
+        archive = next
+    }
+
+    private func transactions(for record: IntradayTRecord) -> [PositionTransaction] {
+        (position(for: record)?.transactions ?? []).filter {
+            ($0.brokerageAccountID == nil || $0.brokerageAccountID == record.account)
+                && IntradayTCalculation.isPrice(IntradayTCalculation.decimal($0.price) ?? 0)
+                && Self.quantity($0) != nil
+        }
+    }
+
+    func fills(for record: IntradayTRecord, leg: IntradayTLeg) -> [PositionTransaction] {
+        let side = leg == .first ? record.direction.firstSide : record.direction.secondSide
+        return transactions(for: record).filter { $0.kind == side }.sorted { $0.date > $1.date }
+    }
+
+    private static func quantity(_ fill: PositionTransaction) -> Int? {
+        guard let count = Int(exactly: fill.quantity), IntradayTCalculation.isQuantity(count) else { return nil }
+        return count
+    }
+
+    private func reservations(for fill: UUID, matching record: IntradayTRecord) -> [(record: UUID, quantity: Int)] {
+        archive.records.filter { $0.account == record.account && $0.symbol == record.symbol }.flatMap { row in
+            var bookings = row.firstFillID == fill ? [(record: row.id, quantity: row.quantity)] : []
+            for allocation in row.secondFills where allocation.fillID == fill {
+                bookings.append((row.id, allocation.quantity))
+            }
+            return bookings
+        }
+    }
+
+    private func used(_ fill: UUID, matching record: IntradayTRecord, excluding id: UUID? = nil) -> Int {
+        reservations(for: fill, matching: record).reduce(0) {
+            $0 + ($1.record == id ? 0 : $1.quantity)
+        }
+    }
+
+    private func actualFee(_ fill: PositionTransaction, record: IntradayTRecord, quantity: Int, offset: Int = 0) -> Decimal? {
+        guard let total = Self.quantity(fill),
+              let fee = fill.fee.flatMap(IntradayTCalculation.decimal), fee >= 0 else { return nil }
+        let preceding = reservations(for: fill.id, matching: record).prefix { $0.record != record.id }
+            .reduce(0) { $0 + $1.quantity }
+        return IntradayTCalculation.proratedFee(fee, used: preceding + offset, quantity: quantity, total: total)
+    }
+
+    func link(_ fillID: UUID, to record: IntradayTRecord, leg: IntradayTLeg) throws {
+        guard let index = archive.records.firstIndex(where: { $0.id == record.id }) else { throw Failure.missingRecord }
+        var next = archive
+        var row = next.records[index]
+        let transactions = transactions(for: row)
+        let side = leg == .first ? row.direction.firstSide : row.direction.secondSide
+        guard let fill = transactions.first(where: { $0.id == fillID && $0.kind == side }),
+              let total = Self.quantity(fill) else { throw Failure.conflictingFill }
+        let available = total - used(fill.id, matching: row, excluding: leg == .first ? row.id : nil)
+        if leg == .first {
+            guard available >= row.quantity,
+                  row.secondFills.allSatisfy({ allocation in
+                      transactions.first(where: { $0.id == allocation.fillID }).map { Self.isSameOrLater($0.date, than: fill.date) } ?? false
+                  })
+            else { throw Failure.conflictingFill }
+            row.firstFillID = fillID
+        } else {
+            let remaining = row.quantity - row.secondFills.reduce(0) { $0 + $1.quantity }
+            guard !row.secondFills.contains(where: { $0.fillID == fillID }),
+                  let first = transactions.first(where: { $0.id == row.firstFillID && $0.kind == row.direction.firstSide }),
+                  used(first.id, matching: row) <= (Self.quantity(first) ?? 0),
+                  Self.isSameOrLater(fill.date, than: first.date), remaining > 0, available > 0
+            else { throw Failure.conflictingFill }
+            row.secondFills.append(IntradayTAllocation(fillID: fillID, quantity: min(remaining, available)))
+            row.lockedPrice = nil
+        }
+        next.records[index] = row
+        try save(next)
+        if leg == .second && row.secondFills.reduce(0, { $0 + $1.quantity }) == row.quantity {
+            showsCompleted = true
+        }
+    }
+
+    func unlink(_ fill: UUID, from record: IntradayTRecord, leg: IntradayTLeg) throws {
+        guard let index = archive.records.firstIndex(where: { $0.id == record.id }) else { throw Failure.missingRecord }
+        var next = archive
+        if leg == .first, next.records[index].firstFillID == fill {
+            next.records[index].firstFillID = nil
+        } else if leg == .second {
+            next.records[index].secondFills.removeAll { $0.fillID == fill }
+        }
+        try save(next)
+        if next.records[index].lockedPrice == nil { showsCompleted = false }
+    }
+
+    private static func isSameOrLater(_ candidate: Date, than first: Date) -> Bool {
+        // The ledger records trade days; createdAt is the time of data entry.
+        Calendar.current.compare(candidate, to: first, toGranularity: .day) != .orderedAscending
+    }
+
+    func linkRecorded(_ fill: PositionTransaction, to id: UUID, leg: IntradayTLeg, account: BrokerageAccountID) {
+        do {
+            guard let row = archive.records.first(where: { $0.id == id && $0.account == account }) else {
+                throw Failure.conflictingFill
+            }
+            try link(fill.id, to: row, leg: leg)
+            recordedFillNotice = nil
+        } catch {
+            recordedFillNotice = MainWorkspacePage.copy("成交已保存，请核对看板关联。", "Fill saved. Check its T board link.")
+                + " " + error.localizedDescription
+        }
+    }
+
+    func snapshot(for record: IntradayTRecord, quote: Quote?, now: Date) -> IntradayTSnapshot {
+        var result = IntradayTSnapshot(firstPrice: record.firstPrice, firstDate: record.date, openQuantity: record.quantity)
+        if let quote, quote.symbol == record.symbol,
+           quote.timestamp.timeIntervalSinceReferenceDate.isFinite,
+           let price = IntradayTCalculation.decimal(quote.price), IntradayTCalculation.isPrice(price) {
+            result.quotePrice = price
+            if TradingCalendar.state(of: record.symbol.market, at: now) != .regular {
+                result.quoteStatus = .reference
+            } else if (quote.sourceDelay ?? 0) != 0 || !(0...120).contains(now.timeIntervalSince(quote.timestamp))
+                        || quote.marketState == .closed {
+                result.quoteStatus = .stale
+            } else {
+                result.quoteStatus = .live
+            }
+        }
+
+        let fills = transactions(for: record)
+        let first = fills.first { $0.id == record.firstFillID && $0.kind == record.direction.firstSide }
+        if let first, let price = IntradayTCalculation.decimal(first.price) {
+            result.firstPrice = price
+            result.firstDate = first.date
+        }
+        if record.firstFillID != nil || !record.secondFills.isEmpty {
+            guard let first, used(first.id, matching: record) <= (Self.quantity(first) ?? 0) else {
+                result.needsReview = true
+                return result
+            }
+            for allocation in record.secondFills {
+                guard let second = fills.first(where: { $0.id == allocation.fillID && $0.kind == record.direction.secondSide }),
+                      allocation.quantity <= result.openQuantity,
+                      used(second.id, matching: record) <= (Self.quantity(second) ?? 0),
+                      Self.isSameOrLater(second.date, than: first.date),
+                      let secondPrice = IntradayTCalculation.decimal(second.price) else {
+                    return reviewRequired(record, quote: result)
+                }
+                let quantity = allocation.quantity
+                let firstFee = actualFee(first, record: record, quantity: quantity, offset: result.pairedQuantity)
+                let secondFee = actualFee(second, record: record, quantity: quantity)
+                let isToday = Calendar.current.isDate(second.date, inSameDayAs: now)
+                result.openQuantity -= quantity
+                result.pairedQuantity += quantity
+                if let firstFee, let secondFee {
+                    let delta = record.direction == .reverse ? result.firstPrice - secondPrice : secondPrice - result.firstPrice
+                    let net = delta * Decimal(quantity) - firstFee - secondFee
+                    result.realizedNet = (result.realizedNet ?? 0) + net
+                    if isToday {
+                        result.realizedTodayNet = (result.realizedTodayNet ?? 0) + net
+                    }
+                } else {
+                    result.feesPending = true
+                    if isToday { result.pendingFeeFillsToday += 1 }
+                }
+            }
+        }
+        guard result.openQuantity > 0 else { return result }
+        let fees = fees(for: record.account, kind: record.security)
+        let firstFee = first.flatMap {
+            actualFee($0, record: record, quantity: result.openQuantity, offset: result.pairedQuantity)
+        }
+        let entry = result.firstPrice
+        let count = result.openQuantity
+        func evaluation(_ exit: Decimal) -> IntradayTCalculation.Result? {
+            IntradayTCalculation.evaluate(direction: record.direction, entry: entry, exit: exit,
+                                          quantity: count, fees: fees, actualFirstFee: firstFee)
+        }
+        func exitPrice(for net: Decimal) -> Decimal? {
+            IntradayTCalculation.exitPrice(direction: record.direction, security: record.security, entry: entry,
+                                           quantity: count, fees: fees, targetNet: net, actualFirstFee: firstFee)
+        }
+        if let price = record.lockedPrice ?? (result.quoteStatus == .live ? result.quotePrice : nil),
+           let estimate = evaluation(price) {
+            result.estimatedNet = estimate.net
+            result.estimatedFees = estimate.fees
+        }
+        result.breakEven = exitPrice(for: 0)
+        result.netAtTarget = record.targetPrice.flatMap { evaluation($0)?.net }
+        result.targetExitPrice = record.targetNet.flatMap { exitPrice(for: $0) }
+        if result.quoteStatus == .live, let last = result.quotePrice,
+           let target = record.targetPrice ?? result.targetExitPrice {
+            result.amountToTarget = max(0, record.direction == .reverse ? last - target : target - last)
+        }
+        return result
+    }
+
+    private func reviewRequired(_ record: IntradayTRecord, quote: IntradayTSnapshot) -> IntradayTSnapshot {
+        IntradayTSnapshot(firstPrice: quote.firstPrice, firstDate: quote.firstDate, openQuantity: record.quantity,
+                          quotePrice: quote.quotePrice, quoteStatus: quote.quoteStatus, needsReview: true)
+    }
+}

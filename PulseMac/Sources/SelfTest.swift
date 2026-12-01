@@ -48,6 +48,17 @@ enum SelfTest {
     @MainActor
     static func runIfRequested() {
         #if DEBUG
+        if CommandLine.arguments.contains("--intraday-t-selftest") {
+            guard CommandLine.arguments.contains("--main-window-demo") else { exit(1) }
+            do {
+                try IntradayTBoardSelfTest.run()
+                print("PULSE_INTRADAY_T_SELFTEST passed")
+                exit(0)
+            } catch {
+                print("PULSE_INTRADAY_T_SELFTEST failed: \(error)")
+                exit(1)
+            }
+        }
         if CommandLine.arguments.contains("--holding-quotes-selftest") {
             guard CommandLine.arguments.contains("--main-window-demo") else {
                 print("PULSE_HOLDING_QUOTES_SELFTEST failed: isolated demo required")

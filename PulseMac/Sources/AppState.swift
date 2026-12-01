@@ -18,6 +18,7 @@ final class AppState {
     let onboarding: OnboardingState
     let watchlist: WatchlistStore
     let sharedWatchlist: SharedWatchlist
+    let intradayT: IntradayTBoardStore
     let folderSync: FolderSyncController
     @ObservationIgnored private(set) var cloudSync: MacCloudSyncBinding?
     private(set) var cloudSyncConfigurationError: String?
@@ -162,7 +163,9 @@ final class AppState {
         self.settings = settings
         self.onboarding = onboarding
         self.watchlist = watchlist
-        self.sharedWatchlist = SharedWatchlist(store: watchlist, defaults: storeDefaults)
+        let sharedWatchlist = SharedWatchlist(store: watchlist, defaults: storeDefaults)
+        self.sharedWatchlist = sharedWatchlist
+        self.intradayT = IntradayTBoardStore(defaults: storeDefaults, watchlist: watchlist, shared: sharedWatchlist)
         self.folderSync = folderSync
         self.cloudSyncDefaults = storeDefaults
         self.cloudSyncRequested = storeDefaults.bool(forKey: "pulse.cloudSync.enabled")

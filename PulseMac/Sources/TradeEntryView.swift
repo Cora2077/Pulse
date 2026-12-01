@@ -206,9 +206,9 @@ struct TradeEntryView: View {
 
     /// Where the page dismisses to: the trade log for edits, the hub for records.
     private var dismissRoute: PopoverRoute {
-        editing != nil
-            ? .transactions(symbol, returnRoute)
-            : .position(symbol, returnRoute)
+        if editing != nil { return .transactions(symbol, returnRoute) }
+        if case .intradayT = returnRoute { return .list }
+        return .position(symbol, returnRoute)
     }
 
     /// Whether the draft's own account no longer matches the store. The form
@@ -838,12 +838,14 @@ struct TradeEntryView: View {
                 date: date,
                 fee: parsedFee
             )
+            let account: BrokerageAccountID = appState.watchlist.brokerageAccountsEnabled ? draftAccount : .unassigned
             do {
-                _ = try appState.watchlist.recordTransaction(
+                let saved = try appState.watchlist.recordTransaction(
                     item.symbol,
                     transaction,
-                    account: appState.watchlist.brokerageAccountsEnabled ? draftAccount : .unassigned
+                    account: account
                 )
+                linkIntradayTFill(saved, account: account)
             } catch {
                 didSave = false
                 errorMessage = Self.describe(error)
@@ -859,7 +861,7 @@ struct TradeEntryView: View {
         // combination (a margin buy in mengmeng) and say why, and the form
         // stays open on the fields that caused it.
         do {
-            _ = try appState.watchlist.recordBuyTransaction(
+            let saved = try appState.watchlist.recordBuyTransaction(
                 symbol,
                 PositionTransaction(
                     kind: .buy,
@@ -872,6 +874,7 @@ struct TradeEntryView: View {
                 ),
                 account: account
             )
+            linkIntradayTFill(saved, account: saved.brokerageAccountID ?? account)
             didSave = true
             // The trade landed in its destination ledger, so the app follows it
             // there: the hub this form dismisses to must describe the position
@@ -885,6 +888,11 @@ struct TradeEntryView: View {
             didSave = false
             errorMessage = Self.describe(error)
         }
+    }
+
+    private func linkIntradayTFill(_ fill: PositionTransaction, account: BrokerageAccountID) {
+        guard case .intradayT(let id, let leg) = returnRoute, let leg else { return }
+        appState.intradayT.linkRecorded(fill, to: id, leg: leg, account: account)
     }
 
     /// A store error is never swallowed into a generic sentence: a refusal the
