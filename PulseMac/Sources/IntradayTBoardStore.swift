@@ -84,12 +84,13 @@ final class IntradayTBoardStore {
     let archiveIsUnreadable: Bool
     var isVisible = false
     var expandedID: UUID?
-    var recentlyAddedID: UUID?
+    var scrollTargetID: UUID?
     var addSymbol: SymbolID?
     var isAdding = false
     var showsCompleted = false
     var pickedIDs: Set<UUID> = []
     var recordedFillNotice: String?
+    var draftExitPrices: [UUID: String] = [:]
     var draftDirection: IntradayTDirection = .reverse
     var draftFirstPrice = ""
     var draftQuantity = ""
@@ -166,7 +167,7 @@ final class IntradayTBoardStore {
         try save(next)
         showsCompleted = false
         expandedID = nil
-        recentlyAddedID = record.id
+        scrollTargetID = record.id
         cancelAdding()
     }
 
@@ -200,15 +201,34 @@ final class IntradayTBoardStore {
     func update(_ record: IntradayTRecord) throws {
         guard let index = archive.records.firstIndex(where: { $0.id == record.id }) else { throw Failure.missingRecord }
         let current = archive.records[index]
-        guard [record.targetPrice, record.lockedPrice].allSatisfy({ value in
-            value.map { current.security.ticks(at: $0) != nil } ?? true
-        }), record.targetNet.map({ !$0.isNaN && abs($0) <= 100_000_000_000_000_000 }) ?? true
+        guard record.targetPrice.map({ current.security.ticks(at: $0) != nil }) ?? true,
+              record.targetNet.map({ !$0.isNaN && abs($0) <= 100_000_000_000_000_000 }) ?? true
         else { throw Failure.invalidInput }
         var next = archive
         next.records[index].targetPrice = record.targetPrice
         next.records[index].targetNet = record.targetNet
-        next.records[index].lockedPrice = record.lockedPrice
         try save(next)
+    }
+
+    func setEstimateLock(for id: UUID, price: Decimal?) throws {
+        guard let index = archive.records.firstIndex(where: { $0.id == id }) else { throw Failure.missingRecord }
+        let record = archive.records[index]
+        guard record.lockedPrice != price else { return }
+        if let price {
+            let current = snapshot(for: record, quote: nil, now: .now)
+            guard record.lockedPrice == nil, current.openQuantity > 0, !current.needsReview,
+                  record.security.ticks(at: price) != nil else { throw Failure.invalidInput }
+        }
+        var next = archive
+        next.records[index].lockedPrice = price
+        try save(next)
+        draftExitPrices.removeValue(forKey: id)
+        if price == nil, let oldPrice = record.lockedPrice {
+            draftExitPrices[id] = NSDecimalNumber(decimal: oldPrice).stringValue
+        }
+        expandedID = nil
+        scrollTargetID = id
+        showsCompleted = price != nil
     }
 
     func remove(_ id: UUID) throws {
@@ -216,6 +236,7 @@ final class IntradayTBoardStore {
         next.records.removeAll { $0.id == id }
         try save(next)
         pickedIDs.remove(id)
+        draftExitPrices.removeValue(forKey: id)
         if expandedID == id { expandedID = nil }
     }
 
@@ -306,8 +327,12 @@ final class IntradayTBoardStore {
         }
         next.records[index] = row
         try save(next)
-        if leg == .second && row.secondFills.reduce(0, { $0 + $1.quantity }) == row.quantity {
-            showsCompleted = true
+        if leg == .second {
+            draftExitPrices.removeValue(forKey: row.id)
+            if row.secondFills.reduce(0, { $0 + $1.quantity }) == row.quantity {
+                scrollTargetID = row.id
+                showsCompleted = true
+            }
         }
     }
 

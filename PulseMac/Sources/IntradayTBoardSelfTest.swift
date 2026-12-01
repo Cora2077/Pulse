@@ -21,7 +21,7 @@ enum IntradayTBoardSelfTest {
         try board.setFees(estimatedFees, account: account, kind: .stock)
         try board.setFees(estimatedFees, account: account, kind: .etf)
         try board.add(account: account, symbol: stock, direction: .reverse, firstPrice: 10.2, quantity: 400, date: now)
-        let recordID = try require(board.recentlyAddedID, "new row focuses in its account")
+        let recordID = try require(board.scrollTargetID, "new row focuses in its account")
         try expect(board.expandedID == nil, "new row leaves results unobstructed")
         var record = try require(board.records(for: account).first, "new record")
         record.targetPrice = Decimal(string: "10.05")
@@ -36,6 +36,23 @@ enum IntradayTBoardSelfTest {
         try expect(result.quoteStatus == .stale && result.estimatedNet == nil && result.netAtTarget == 50, "stale quote retains manual scenario")
         quote.timestamp = now.addingTimeInterval(1)
         try expect(board.snapshot(for: record, quote: quote, now: now).quoteStatus == .stale, "future quote cannot drive the estimate")
+
+        let ledgerBeforeLock = watchlist.item(for: stock)?.transactions
+        do {
+            try board.setEstimateLock(for: recordID, price: Decimal(string: "10.123"))
+            throw Check.failed("locked estimate accepted an invalid stock tick")
+        } catch IntradayTBoardStore.Failure.invalidInput { }
+        let exitPrice = try require(Decimal(string: "10.05"), "manual exit price")
+        try board.setEstimateLock(for: recordID, price: exitPrice)
+        let locked = try require(board.records(for: account).first, "locked record")
+        let estimate = board.snapshot(for: locked, quote: quote, now: now)
+        try expect(board.showsCompleted && board.scrollTargetID == recordID && board.expandedID == nil,
+                   "quick lock reveals the completed row without expanding it")
+        try expect(estimate.estimatedNet == 50 && estimate.realizedNet == nil, "manual exit freezes the estimate only")
+        try expect(watchlist.item(for: stock)?.transactions == ledgerBeforeLock, "quick lock does not touch the ledger")
+        try board.setEstimateLock(for: recordID, price: nil)
+        try expect(!board.showsCompleted && board.draftExitPrices[recordID] == "10.05", "unlock returns to the open row with its last price")
+        board.draftExitPrices.removeValue(forKey: recordID)
 
         let first = PositionTransaction(kind: .sell, price: 10.2, quantity: 400, date: now, fee: 5)
         let partial = PositionTransaction(kind: .buy, price: 10.1, quantity: 200, date: now, fee: 3)
@@ -98,6 +115,8 @@ enum IntradayTBoardSelfTest {
         if CommandLine.arguments.contains("--export-render-base64") {
             try render(state: state, scheme: .light, name: "t-board-light.png")
             try render(state: state, scheme: .dark, name: "t-board-dark.png")
+            try board.setEstimateLock(for: recordID, price: exitPrice)
+            try render(state: state, scheme: .light, name: "t-board-locked.png")
         }
     }
 

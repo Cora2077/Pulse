@@ -70,8 +70,8 @@ struct IntradayTBoardView: View {
                     .onChange(of: board.expandedID, initial: true) { _, id in
                         if let id { reader.scrollTo(id) }
                     }
-                    .onChange(of: board.recentlyAddedID) { _, id in
-                        if let id { reader.scrollTo(id) }
+                    .onChange(of: visible.map(\.id)) { _, ids in
+                        if let id = board.scrollTargetID, ids.contains(id) { reader.scrollTo(id) }
                     }
                     .onChange(of: board.isAdding, initial: true) { _, adding in
                         if adding { reader.scrollTo("add-form", anchor: .bottom) }
@@ -106,7 +106,15 @@ struct IntradayTBoardView: View {
                         .frame(maxWidth: .infinity)
                 }
                 ForEach(visible) { row in
-                    line(row).id(row.id)
+                    VStack(alignment: .leading, spacing: 0) {
+                        line(row)
+                        if row.record.lockedPrice != nil || (!row.isCompleted && !row.snapshot.needsReview) {
+                            IntradayTExitControls(record: row.record, quantity: row.snapshot.openQuantity, route: $route)
+                                .padding(.leading, 29)
+                                .padding(.trailing, 4)
+                                .padding(.bottom, 8)
+                        }
+                    }.id(row.id)
                     if board.expandedID == row.id {
                         IntradayTRowEditor(record: row.record, snapshot: row.snapshot, route: $route)
                             .padding(.bottom, 7)
@@ -175,14 +183,20 @@ struct IntradayTBoardView: View {
     }
 
     private func totals(for scope: [Row], all: [Row], pickedCount: Int) -> some View {
-        let valued = board.showsCompleted ? scope.filter(\.isPaired) : scope
+        let paired = scope.filter(\.isPaired)
+        let showLockedTotal = board.showsCompleted && paired.isEmpty && !scope.isEmpty
+        let valued = board.showsCompleted && !showLockedTotal ? paired : scope
         let gross = valued.compactMap(\.gross)
         let net = valued.compactMap(\.net)
         let grossAmount = gross.isEmpty ? nil : gross.reduce(0, +)
         let netAmount = net.isEmpty ? nil : net.reduce(0, +)
         let hasReferenceQuote = scope.contains { !$0.isCompleted && $0.gross != nil && $0.snapshot.quoteStatus == .reference }
-        let hasReferenceFees = scope.contains { !$0.isPaired && $0.net != nil && $0.snapshot.usesReferenceFees }
+        let hasReferenceFees = valued.contains { !$0.isPaired && $0.net != nil && $0.snapshot.usesReferenceFees }
         let label = pickedCount > 0 ? tCopy("选中 \(pickedCount) 笔", "\(pickedCount) selected") : tCopy("全部", "All")
+        let grossTitle = showLockedTotal ? tCopy("锁定金额", "Locked gross")
+            : board.showsCompleted ? tCopy("已配对毛额", "Paired gross") : tCopy("做 T 金额", "T amount")
+        let netTitle = showLockedTotal ? tCopy("锁定净额", "Locked net")
+            : board.showsCompleted ? tCopy("已配对净额", "Paired net") : tCopy("扣费后预估", "Estimated net")
         let selectAll = all.map(\.id)
         return HStack(alignment: .top, spacing: 9) {
             VStack(alignment: .leading, spacing: 2) {
@@ -198,7 +212,7 @@ struct IntradayTBoardView: View {
                     .buttonStyle(.pressable)
                     .disabled(all.isEmpty)
                     .accessibilityLabel(pickedCount == all.count ? tCopy("清除勾选", "Clear selection") : tCopy("全选", "Select all"))
-                    Text(label + (board.showsCompleted ? tCopy(" · 已配对毛额", " · Paired gross") : tCopy(" · 做 T 金额", " · T amount")))
+                    Text(label + " · " + grossTitle)
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Text(tMoney(grossAmount))
@@ -210,7 +224,7 @@ struct IntradayTBoardView: View {
                     .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
             }.frame(maxWidth: .infinity, alignment: .leading)
             VStack(alignment: .trailing, spacing: 2) {
-                Text(board.showsCompleted ? tCopy("已配对净额", "Paired net") : tCopy("扣费后预估", "Estimated net"))
+                Text(netTitle)
                     .font(.caption).foregroundStyle(.secondary)
                 Text(tMoney(netAmount))
                     .font(.system(size: 16, weight: .semibold)).monospacedDigit()
@@ -478,6 +492,80 @@ private struct IntradayTAddForm: View {
     }
 }
 
+private struct IntradayTExitControls: View {
+    @Environment(AppState.self) private var appState
+    let record: IntradayTRecord
+    let quantity: Int
+    @Binding var route: PopoverRoute
+    @State private var error: String?
+
+    private var board: IntradayTBoardStore { appState.intradayT }
+    private var priceLabel: String {
+        record.direction == .reverse ? tCopy("回补价", "Buy-back price") : tCopy("卖出价", "Sell price")
+    }
+
+    var body: some View {
+        let text = board.draftExitPrices[record.id] ?? ""
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                if let price = record.lockedPrice {
+                    Text(priceLabel + " " + tPrice(price, digits: record.security.decimals))
+                        .monospacedDigit().foregroundStyle(.secondary)
+                    Button(tCopy("解除锁定", "Unlock")) { setLock(nil) }
+                } else {
+                    TextField(priceLabel, text: Binding(
+                        get: { board.draftExitPrices[record.id] ?? "" },
+                        set: {
+                            board.draftExitPrices[record.id] = $0
+                            error = nil
+                        }
+                    ))
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 99)
+                    .monospacedDigit()
+                    .onSubmit { lock(text) }
+                    .accessibilityLabel(priceLabel)
+                    .accessibilityIdentifier("intraday-t-exit-price")
+                    Button(tCopy("锁定", "Lock")) { lock(text) }
+                        .help(tCopy("按成交价锁定测算", "Lock the estimate at the fill price"))
+                        .accessibilityIdentifier("intraday-t-lock")
+                        .disabled(text.isEmpty)
+                    if board.position(for: record) != nil {
+                        Button(tCopy("记成交", "Record fill")) { recordFill(text) }
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            if let error { Text(error).foregroundStyle(.red) }
+        }
+        .font(.caption2)
+    }
+
+    private func lock(_ text: String) {
+        guard let price = tDecimal(text), record.security.ticks(at: price) != nil else {
+            error = tCopy("请输入有效的" + priceLabel + "。", "Enter a valid fill price.")
+            return
+        }
+        setLock(price)
+    }
+
+    private func setLock(_ price: Decimal?) {
+        do { try board.setEstimateLock(for: record.id, price: price); error = nil }
+        catch { self.error = error.localizedDescription }
+    }
+
+    private func recordFill(_ text: String) {
+        let price = tDecimal(text)
+        guard text.isEmpty || price.flatMap({ record.security.ticks(at: $0) }) != nil else {
+            error = tCopy("请输入有效的" + priceLabel + "。", "Enter a valid fill price.")
+            return
+        }
+        let side: TradeSide = record.direction == .reverse ? .buy : .sell
+        route = .trade(record.symbol, side, .intradayT(record.id, .second, price: price, quantity: quantity))
+    }
+}
+
 private struct IntradayTRowEditor: View {
     @Environment(AppState.self) private var appState
     let record: IntradayTRecord
@@ -485,8 +573,6 @@ private struct IntradayTRowEditor: View {
     @Binding var route: PopoverRoute
     @State private var targetPrice = ""
     @State private var targetNet = ""
-    @State private var lockPrice = ""
-    @State private var showsLock = false
     @State private var confirmsRemoval = false
     @State private var error: String?
 
@@ -524,14 +610,6 @@ private struct IntradayTRowEditor: View {
                     .foregroundStyle(.secondary)
             }
             HStack {
-                if record.lockedPrice != nil {
-                    Button(tCopy("解除锁定", "Unlock")) {
-                        update { $0.lockedPrice = nil }
-                        if error == nil { board.showsCompleted = false }
-                    }
-                } else if snapshot.openQuantity > 0 && !snapshot.needsReview {
-                    Button(tCopy("锁定测算", "Lock estimate")) { showsLock.toggle() }
-                }
                 Spacer()
                 Button(role: .destructive) { confirmsRemoval = true } label: {
                     Image(systemName: "trash").accessibilityLabel(tCopy("移除记录", "Remove record"))
@@ -543,12 +621,6 @@ private struct IntradayTRowEditor: View {
                     Spacer()
                     Button(tCopy("取消", "Cancel")) { confirmsRemoval = false }
                     Button(tCopy("移除", "Remove"), role: .destructive) { perform { try board.remove(record.id) } }
-                }
-            }
-            if showsLock && record.lockedPrice == nil {
-                HStack {
-                    TextField(tCopy("第二笔价格", "Second price"), text: $lockPrice).onSubmit(lock)
-                    Button(tCopy("锁定", "Lock"), action: lock)
                 }
             }
             DisclosureGroup(tCopy("关联成交", "Link fills")) {
@@ -621,15 +693,6 @@ private struct IntradayTRowEditor: View {
         let value = tDecimal(text)
         guard text.isEmpty || value != nil else { return }
         if record[keyPath: keyPath] != value { update { $0[keyPath: keyPath] = value } }
-    }
-
-    private func lock() {
-        guard let price = tDecimal(lockPrice) else { error = tCopy("请输入第二笔价格。", "Enter the second price."); return }
-        update { $0.lockedPrice = price }
-        if error == nil {
-            showsLock = false
-            board.showsCompleted = true
-        }
     }
 
     private func update(_ change: (inout IntradayTRecord) -> Void) {

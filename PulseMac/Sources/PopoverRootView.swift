@@ -60,7 +60,7 @@ enum TradeSide: Hashable {
 
 enum PositionReturnRoute: Hashable {
     case list
-    case intradayT(UUID, IntradayTLeg?)
+    case intradayT(UUID, IntradayTLeg?, price: Decimal? = nil, quantity: Int? = nil)
     case detail(SymbolID)
     /// The cross-symbol plan overview. The plan editor is reachable from it,
     /// and coming back from an edit has to land on the overview rather than

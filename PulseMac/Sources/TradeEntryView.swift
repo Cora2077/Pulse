@@ -74,8 +74,13 @@ struct TradeEntryView: View {
         self.editing = nil
         self.returnRoute = returnRoute
         self._route = route
-        _priceText = State(initialValue: "")
-        _quantityText = State(initialValue: "")
+        if case .intradayT(_, .second, let price, let quantity) = returnRoute {
+            _priceText = State(initialValue: price.map { NSDecimalNumber(decimal: $0).stringValue } ?? "")
+            _quantityText = State(initialValue: quantity.map(String.init) ?? "")
+        } else {
+            _priceText = State(initialValue: "")
+            _quantityText = State(initialValue: "")
+        }
         _feeText = State(initialValue: "")
         _date = State(initialValue: Self.marketToday(for: symbol.market))
         _fundingSource = State(initialValue: side == .buy ? .own : nil)
@@ -891,7 +896,7 @@ struct TradeEntryView: View {
     }
 
     private func linkIntradayTFill(_ fill: PositionTransaction, account: BrokerageAccountID) {
-        guard case .intradayT(let id, let leg) = returnRoute, let leg else { return }
+        guard case .intradayT(let id, let leg, _, _) = returnRoute, let leg else { return }
         appState.intradayT.linkRecorded(fill, to: id, leg: leg, account: account)
     }
 
