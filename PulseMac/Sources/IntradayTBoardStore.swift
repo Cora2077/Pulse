@@ -62,6 +62,7 @@ final class IntradayTBoardStore {
     private struct Archive: Codable {
         var records: [IntradayTRecord] = []
         var fees: [FeeKey: IntradayTFees] = [:]
+        var displayOrders: [BrokerageAccountID: [UUID]]?
     }
 
     enum Failure: LocalizedError {
@@ -113,7 +114,31 @@ final class IntradayTBoardStore {
     }
 
     func records(for account: BrokerageAccountID) -> [IntradayTRecord] {
-        archive.records.filter { $0.account == account }
+        let records = archive.records.filter { $0.account == account }
+        guard let order = archive.displayOrders?[account] else { return records }
+        var remaining = Dictionary(uniqueKeysWithValues: records.map { ($0.id, $0) })
+        let ordered = order.compactMap { remaining.removeValue(forKey: $0) }
+        return ordered + records.filter { remaining[$0.id] != nil }
+    }
+
+    func move(_ id: UUID, to target: UUID, within visible: [UUID], account: BrokerageAccountID) throws {
+        guard id != target else { return }
+        let order = records(for: account).map(\.id)
+        let visibleIDs = Set(visible)
+        guard order.filter({ visibleIDs.contains($0) }) == visible,
+              let from = visible.firstIndex(of: id), let to = visible.firstIndex(of: target) else {
+            throw Failure.missingRecord
+        }
+        var reordered = visible
+        reordered.remove(at: from)
+        reordered.insert(id, at: to)
+        var moves = reordered.makeIterator()
+        var displayOrders = archive.displayOrders ?? [:]
+        displayOrders[account] = order.map { visibleIDs.contains($0) ? (moves.next() ?? $0) : $0 }
+        var next = archive
+        // The ledger's fee allocation uses the original record order.
+        next.displayOrders = displayOrders
+        try save(next)
     }
 
     func security(for item: WatchItem) -> IntradayTSecurity? {
@@ -233,6 +258,9 @@ final class IntradayTBoardStore {
 
     func remove(_ id: UUID) throws {
         var next = archive
+        if let account = next.records.first(where: { $0.id == id })?.account {
+            next.displayOrders?[account]?.removeAll { $0 == id }
+        }
         next.records.removeAll { $0.id == id }
         try save(next)
         pickedIDs.remove(id)

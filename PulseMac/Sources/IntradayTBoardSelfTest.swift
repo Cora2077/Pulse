@@ -105,6 +105,7 @@ enum IntradayTBoardSelfTest {
         let referenced = board.snapshot(for: searchRow, quote: outsideQuote, now: now)
         try expect(referenced.estimatedGross == 50 && referenced.estimatedNet == 40 && referenced.usesReferenceFees,
                    "reference ETF fee makes both amounts visible before configuring fees")
+        try verifyReordering(state: state, account: account, group: groupID, at: now)
 
         board.isVisible = true
         board.showsCompleted = false
@@ -118,6 +119,42 @@ enum IntradayTBoardSelfTest {
             try board.setEstimateLock(for: recordID, price: exitPrice)
             try render(state: state, scheme: .light, name: "t-board-locked.png")
         }
+    }
+
+    private static func verifyReordering(state: AppState, account: BrokerageAccountID, group: UUID, at date: Date) throws {
+        let board = state.intradayT
+        let watchlist = state.watchlist
+        let symbol = SymbolID(market: .sh, code: "600006")
+        watchlist.add(SymbolInfo(symbol: symbol, name: "排序样例", type: .equity), to: group)
+        let buy = PositionTransaction(kind: .buy, price: 10, quantity: 3, date: date, fee: 1)
+        let sell = PositionTransaction(kind: .sell, price: 11, quantity: 3, date: date, fee: 1)
+        watchlist.addTransaction(symbol, buy)
+        watchlist.addTransaction(symbol, sell)
+        for _ in 0..<3 {
+            try board.add(account: account, symbol: symbol, direction: .forward, firstPrice: 10, quantity: 1, date: date)
+            let row = try require(board.records(for: account).last, "new split-fill record")
+            try board.link(buy.id, to: row, leg: .first)
+            try board.link(sell.id, to: row, leg: .second)
+        }
+        let before = board.records(for: account).filter { $0.symbol == symbol }
+        let ids = before.map(\.id)
+        let estimates = before.map { board.snapshot(for: $0, quote: nil, now: date).realizedNet }
+        try expect(estimates[0] != estimates[1], "split fixture assigns the rounding remainder to one row")
+        try board.move(ids[0], to: ids[1], within: Array(ids.prefix(2)), account: account)
+        let expectedOrder = [ids[1], ids[0], ids[2]]
+        let after = board.records(for: account).filter { $0.symbol == symbol }
+        try expect(after.map(\.id) == expectedOrder, "reorder moves only the visible records")
+        try expect(after.map { board.snapshot(for: $0, quote: nil, now: date).realizedNet }
+                   == [estimates[1], estimates[0], estimates[2]], "visual order does not change fill-fee allocation")
+        let defaults = try require(UserDefaults(suiteName: MainWindowDemo.userDefaultsSuite), "isolated defaults")
+        let reopened = IntradayTBoardStore(defaults: defaults, watchlist: watchlist, shared: state.sharedWatchlist)
+        try expect(reopened.records(for: account).filter { $0.symbol == symbol }.map(\.id) == expectedOrder,
+                   "visual order survives reloading the board")
+        do {
+            try board.move(ids[0], to: ids[1], within: Array(ids.prefix(2)), account: account)
+            throw Check.failed("stale reorder overwrote the current order")
+        } catch IntradayTBoardStore.Failure.missingRecord { }
+        for id in ids { try board.remove(id) }
     }
 
     private enum Check: Error { case failed(String) }
