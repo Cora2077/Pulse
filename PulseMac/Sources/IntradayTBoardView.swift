@@ -44,27 +44,49 @@ struct IntradayTBoardView: View {
         let rows = board.records(for: account).map {
             Row(record: $0, snapshot: board.snapshot(for: $0, quote: appState.market.quote(for: $0.symbol), now: now))
         }
-        let running = rows.filter { !$0.isCompleted }
-        let done = rows.filter(\.isCompleted)
-        let liveAmounts = running.compactMap { $0.snapshot.estimatedNet }
-        let booked = rows.compactMap { $0.snapshot.realizedTodayNet }
-        let pendingFees = rows.reduce(0) { $0 + $1.snapshot.pendingFeeFillsToday }
-        return ScrollViewReader { reader in
-            scrollContent(running: running, done: done,
-                          liveAmount: liveAmounts.isEmpty ? nil : liveAmounts.reduce(0, +),
-                          valuedCount: liveAmounts.count, realized: booked.isEmpty ? nil : booked.reduce(0, +),
-                          pendingFees: pendingFees)
-                .onChange(of: board.expandedID, initial: true) { _, id in
-                    if let id { reader.scrollTo(id) }
+        let open = rows.filter { !$0.isCompleted }
+        let closed = rows.filter(\.isCompleted)
+        let visible = board.showsCompleted ? closed : open
+        let picked = visible.filter { board.pickedIDs.contains($0.id) }
+        return VStack(spacing: 7) {
+            accountLine
+            totals(for: picked.isEmpty ? visible : picked, all: visible, pickedCount: picked.count)
+            HStack(spacing: 4) {
+                stage(tCopy("进行中", "Open") + " \(open.count)", completed: false)
+                stage(tCopy("已完成", "Closed") + " \(closed.count)", completed: true)
+                Spacer()
+                let booked = rows.compactMap { $0.snapshot.realizedTodayNet }
+                let pending = rows.reduce(0) { $0 + $1.snapshot.pendingFeeFillsToday }
+                if board.showsCompleted && pending > 0 {
+                    Text(tCopy("\(pending) 笔费用待核", "\(pending) fees pending"))
+                        .font(.caption2).foregroundStyle(.secondary)
+                } else if board.showsCompleted && !booked.isEmpty {
+                    Text(tCopy("今日已入账 ", "Booked today ") + tMoney(booked.reduce(0, +)))
+                        .font(.caption2).monospacedDigit().foregroundStyle(.secondary)
                 }
+            }
+            ScrollViewReader { reader in
+                rowsView(visible)
+                    .onChange(of: board.expandedID, initial: true) { _, id in
+                        if let id { reader.scrollTo(id) }
+                    }
+                    .onChange(of: board.recentlyAddedID) { _, id in
+                        if let id { reader.scrollTo(id) }
+                    }
+                    .onChange(of: board.isAdding, initial: true) { _, adding in
+                        if adding { reader.scrollTo("add-form", anchor: .bottom) }
+                    }
+            }
+            addBar
         }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 4)
+        .controlSize(.small)
     }
 
-    private func scrollContent(running: [Row], done: [Row], liveAmount: Decimal?, valuedCount: Int,
-                               realized: Decimal?, pendingFees: Int) -> some View {
+    private func rowsView(_ visible: [Row]) -> some View {
         ScrollView {
-            VStack(spacing: 7) {
-                header
+            VStack(spacing: 0) {
                 if board.archiveIsUnreadable {
                     Text(tCopy("无法读取本机做 T 记录。", "Local T board records could not be read."))
                         .font(.caption).foregroundStyle(.red)
@@ -76,46 +98,25 @@ struct IntradayTBoardView: View {
                         Button(tCopy("关闭", "Dismiss")) { board.recordedFillNotice = nil }
                     }
                 }
-                if board.isAdding { IntradayTAddForm(account: account).id(account) }
-                totals(liveAmount: liveAmount, count: valuedCount, openCount: running.count,
-                       realized: realized, pendingFees: pendingFees)
-                HStack(spacing: 4) {
-                    stage(tCopy("进行中", "Open") + " \(running.count)", completed: false)
-                    stage(tCopy("已完成", "Closed") + " \(done.count)", completed: true)
-                    Spacer()
-                    Text("CNY").font(.caption2).foregroundStyle(.secondary)
-                }
-                let visible = board.showsCompleted ? done : running
-                if visible.isEmpty {
+                if visible.isEmpty && !board.isAdding {
                     Text(board.showsCompleted
                          ? tCopy("暂无已完成记录", "No completed records")
                          : tCopy("添加一笔，开始跟踪做 T", "Add a record to start tracking"))
                         .font(.caption).foregroundStyle(.secondary).padding(.vertical, 22)
                         .frame(maxWidth: .infinity)
-                } else {
-                    VStack(spacing: 0) {
-                        HStack(spacing: 8) {
-                            Text(tCopy("标的", "Symbol")).frame(maxWidth: .infinity, alignment: .leading)
-                            Text(tCopy("现价", "Price")).frame(width: 63, alignment: .trailing)
-                            Text(board.showsCompleted ? tCopy("净额 / 状态", "Net / status") : tCopy("净额 / 离目标", "Net / target"))
-                                .frame(width: 94, alignment: .trailing)
-                        }
-                        .font(.caption2).foregroundStyle(.secondary).padding(.horizontal, 4).padding(.bottom, 5)
-                        Divider()
-                        ForEach(visible) { row in
-                            line(row).id(row.id)
-                            if board.expandedID == row.id {
-                                IntradayTRowEditor(record: row.record, snapshot: row.snapshot, route: $route)
-                                    .padding(.bottom, 8)
-                            }
-                            Divider()
-                        }
+                }
+                ForEach(visible) { row in
+                    line(row).id(row.id)
+                    if board.expandedID == row.id {
+                        IntradayTRowEditor(record: row.record, snapshot: row.snapshot, route: $route)
+                            .padding(.bottom, 7)
                     }
+                    Divider()
+                }
+                if board.isAdding {
+                    IntradayTAddForm(account: account).id("add-form").padding(.top, 7)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.bottom, 10)
-            .controlSize(.small)
         }
         .scrollIndicators(.hidden)
     }
@@ -125,9 +126,12 @@ struct IntradayTBoardView: View {
         var snapshot: IntradayTSnapshot
         var id: UUID { record.id }
         var isCompleted: Bool { !snapshot.needsReview && (snapshot.openQuantity == 0 || record.lockedPrice != nil) }
+        var isPaired: Bool { isCompleted && record.lockedPrice == nil }
+        var gross: Decimal? { isPaired ? snapshot.realizedGross : snapshot.estimatedGross }
+        var net: Decimal? { isPaired ? snapshot.realizedNet : snapshot.estimatedNet }
     }
 
-    private var header: some View {
+    private var accountLine: some View {
         HStack {
             if appState.watchlist.brokerageAccountsEnabled {
                 Menu {
@@ -140,44 +144,83 @@ struct IntradayTBoardView: View {
                 .menuStyle(.borderlessButton)
                 .fixedSize()
             } else {
-                Text(AccountIdentity.title(account)).font(.system(size: 12, weight: .semibold))
+                Text(AccountIdentity.title(account)).font(.system(size: 11, weight: .medium))
             }
             Spacer()
-            Button {
-                if board.isAdding { board.cancelAdding() }
-                else {
-                    board.draftDate = .now
-                    board.isAdding = true
+        }
+    }
+
+    private var addBar: some View {
+        @Bindable var board = board
+        return HStack(spacing: 6) {
+            TextField(tCopy("添加标的 · 代码或名称", "Search by name or code"), text: $board.draftSearchQuery)
+                .onChange(of: board.draftSearchQuery) { _, query in
+                    if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { beginAdding() }
                 }
-            } label: {
-                if board.isAdding { Text(tCopy("取消", "Cancel")) }
-                else { Label(tCopy("添加", "Add"), systemImage: "plus") }
+                .onSubmit { beginAdding() }
+                .accessibilityIdentifier("intraday-t-search")
+            Button(board.isAdding ? tCopy("取消", "Cancel") : tCopy("添加", "Add")) {
+                if board.isAdding { board.cancelAdding() }
+                else { beginAdding() }
             }
-            .disabled(board.archiveIsUnreadable)
         }
+        .disabled(board.archiveIsUnreadable)
     }
 
-    private func totals(liveAmount: Decimal?, count: Int, openCount: Int, realized: Decimal?, pendingFees: Int) -> some View {
-        HStack(spacing: 10) {
-            metric(tCopy("预估净额", "Estimated net"), value: liveAmount,
-                   detail: tCopy("\(count) / \(openCount) 笔有效", "\(count) of \(openCount) valued"))
-            Divider()
-            metric(tCopy("今日已入账", "Booked today"), value: realized,
-                   detail: pendingFees > 0 ? tCopy("\(pendingFees) 笔费用待核", "\(pendingFees) with unverified fees")
-                       : tCopy("按已配对成交", "From paired fills"))
+    private func beginAdding() {
+        guard !board.isAdding else { return }
+        board.expandedID = nil
+        board.draftDate = .now
+        board.isAdding = true
+    }
+
+    private func totals(for scope: [Row], all: [Row], pickedCount: Int) -> some View {
+        let valued = board.showsCompleted ? scope.filter(\.isPaired) : scope
+        let gross = valued.compactMap(\.gross)
+        let net = valued.compactMap(\.net)
+        let grossAmount = gross.isEmpty ? nil : gross.reduce(0, +)
+        let netAmount = net.isEmpty ? nil : net.reduce(0, +)
+        let hasReferenceQuote = scope.contains { !$0.isCompleted && $0.gross != nil && $0.snapshot.quoteStatus == .reference }
+        let hasReferenceFees = scope.contains { !$0.isPaired && $0.net != nil && $0.snapshot.usesReferenceFees }
+        let label = pickedCount > 0 ? tCopy("选中 \(pickedCount) 笔", "\(pickedCount) selected") : tCopy("全部", "All")
+        let selectAll = all.map(\.id)
+        return HStack(alignment: .top, spacing: 9) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    Button {
+                        if pickedCount == all.count { board.pickedIDs.subtract(selectAll) }
+                        else { board.pickedIDs.formUnion(selectAll) }
+                    } label: {
+                        Image(systemName: pickedCount == 0 ? "square" : pickedCount == all.count
+                              ? "checkmark.square.fill" : "minus.square.fill")
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    .buttonStyle(.pressable)
+                    .disabled(all.isEmpty)
+                    .accessibilityLabel(pickedCount == all.count ? tCopy("清除勾选", "Clear selection") : tCopy("全选", "Select all"))
+                    Text(label + (board.showsCompleted ? tCopy(" · 已配对毛额", " · Paired gross") : tCopy(" · 做 T 金额", " · T amount")))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Text(tMoney(grossAmount))
+                    .font(.system(size: 23, weight: .semibold)).monospacedDigit()
+                    .foregroundStyle(netColor(grossAmount)).lineLimit(1).minimumScaleFactor(0.58)
+                    .accessibilityIdentifier("intraday-t-total-gross")
+                Text(hasReferenceQuote ? tCopy("休市参考 · \(gross.count) / \(scope.count) 笔", "Reference quote · \(gross.count) / \(scope.count)")
+                     : tCopy("\(gross.count) / \(scope.count) 笔有金额", "\(gross.count) / \(scope.count) valued"))
+                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .trailing, spacing: 2) {
+                Text(board.showsCompleted ? tCopy("已配对净额", "Paired net") : tCopy("扣费后预估", "Estimated net"))
+                    .font(.caption).foregroundStyle(.secondary)
+                Text(tMoney(netAmount))
+                    .font(.system(size: 16, weight: .semibold)).monospacedDigit()
+                    .foregroundStyle(netColor(netAmount)).lineLimit(1).minimumScaleFactor(0.64)
+                if hasReferenceFees {
+                    Text(tCopy("含参考费率", "Reference fees")).font(.caption2).foregroundStyle(.secondary)
+                }
+            }.frame(maxWidth: .infinity, alignment: .trailing)
         }
-        .fixedSize(horizontal: false, vertical: true)
         .padding(9).background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
-    }
-
-    private func metric(_ title: String, value: Decimal?, detail: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.caption).foregroundStyle(.secondary)
-            Text(tMoney(value)).font(.system(size: 18, weight: .semibold)).monospacedDigit()
-                .foregroundStyle(netColor(value)).lineLimit(1).minimumScaleFactor(0.65)
-            Text(detail).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func stage(_ label: String, completed: Bool) -> some View {
@@ -194,33 +237,83 @@ struct IntradayTBoardView: View {
     private func line(_ row: Row) -> some View {
         let record = row.record
         let snapshot = row.snapshot
-        let selected = board.expandedID == row.id
-        let amount = row.isCompleted && record.lockedPrice == nil ? snapshot.realizedNet : snapshot.estimatedNet
-        return Button {
-            board.expandedID = selected ? nil : row.id
-        } label: {
-            HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(appState.displayName(for: record.symbol)).font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(selected ? Color.accentColor : Color.primary).lineLimit(1)
-                    Text(record.direction.label + " · " + state(for: row))
-                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                }.frame(maxWidth: .infinity, alignment: .leading)
-                Text(tPrice(snapshot.quotePrice, digits: record.security.decimals))
-                    .font(.system(size: 12, weight: .medium)).monospacedDigit()
-                    .lineLimit(1).minimumScaleFactor(0.75)
-                    .frame(width: 63, alignment: .trailing)
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text(tMoney(amount)).font(.system(size: 12, weight: .semibold)).monospacedDigit()
-                        .foregroundStyle(netColor(amount)).lineLimit(1).minimumScaleFactor(0.75)
-                    Text(quoteNote(for: row)).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                }.frame(width: 94, alignment: .trailing)
+        let expanded = board.expandedID == row.id
+        let picked = board.pickedIDs.contains(row.id)
+        let quantity = row.isPaired ? snapshot.pairedQuantity : snapshot.openQuantity
+        let title = record.displayName ?? appState.displayName(for: record.symbol)
+        return HStack(alignment: .top, spacing: 7) {
+            Button {
+                if picked { board.pickedIDs.remove(row.id) }
+                else { board.pickedIDs.insert(row.id) }
+            } label: {
+                Image(systemName: picked ? "checkmark.square.fill" : "square")
+                    .foregroundStyle(picked ? Color.accentColor : Color.secondary)
+                    .frame(width: 18, height: 20, alignment: .leading)
             }
-            .padding(.horizontal, 4).frame(minHeight: 44)
-            .contentShape(Rectangle())
+            .buttonStyle(.pressable)
+            .accessibilityLabel((picked ? tCopy("取消勾选 ", "Deselect ") : tCopy("勾选 ", "Select ")) + title)
+            Button {
+                board.expandedID = expanded ? nil : row.id
+            } label: {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 5) {
+                        Text(title).font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(expanded ? Color.accentColor : Color.primary).lineLimit(1)
+                        Text(record.direction.label).font(.caption2).fixedSize()
+                            .padding(.horizontal, 4).padding(.vertical, 2)
+                            .foregroundStyle(.secondary)
+                            .background(.quaternary, in: RoundedRectangle(cornerRadius: 4))
+                        Spacer(minLength: 1)
+                        if !row.isCompleted && snapshot.quoteStatus == .reference {
+                            Text(tCopy("休市参考", "Reference")).font(.caption2).foregroundStyle(.secondary)
+                        }
+                        Text(tPrice(snapshot.quotePrice, digits: record.security.decimals))
+                            .font(.system(size: 13, weight: .semibold)).monospacedDigit()
+                            .lineLimit(1)
+                    }
+                    HStack(alignment: .top, spacing: 7) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(tPrice(snapshot.firstPrice, digits: record.security.decimals) + " × " + quantity.formatted())
+                                .font(.caption).monospacedDigit().lineLimit(1)
+                            HStack(spacing: 3) {
+                                Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.system(size: 8))
+                                Text([state(for: row), quoteNote(for: row)].compactMap { $0 }.joined(separator: " · "))
+                                    .lineLimit(1)
+                            }.font(.caption2).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 0)
+                        VStack(alignment: .trailing, spacing: 2) {
+                            if row.gross == nil && !snapshot.needsReview {
+                                Text(snapshot.quoteStatus == .stale ? tCopy("报价过期", "Stale quote") : tCopy("待报价", "No quote"))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            } else {
+                                Text(tMoney(row.gross)).font(.system(size: 17, weight: .semibold)).monospacedDigit()
+                                    .foregroundStyle(netColor(row.gross)).lineLimit(1).minimumScaleFactor(0.7)
+                            }
+                            HStack(spacing: 5) {
+                                if let spread = snapshot.spreadPercent {
+                                    Text(tCopy("价差 ", "Spread ") + PriceFormatter.percent(NSDecimalNumber(decimal: spread).doubleValue))
+                                        .foregroundStyle(netColor(spread))
+                                }
+                                if row.net != nil {
+                                    Text((snapshot.usesReferenceFees ? tCopy("参考净 ", "Ref. net ") : tCopy("净 ", "Net ")) + tMoney(row.net))
+                                        .foregroundStyle(netColor(row.net))
+                                } else if row.isPaired && snapshot.feesPending {
+                                    Text(tCopy("净额待核", "Net unverified")).foregroundStyle(.secondary)
+                                }
+                            }
+                            .font(.caption2).monospacedDigit().lineLimit(1).minimumScaleFactor(0.76)
+                        }
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.pressable)
+            .accessibilityHint(tCopy("展开保本价、目标测算和成交", "Show break-even, targets, and fills"))
         }
-        .buttonStyle(.pressable)
-        .accessibilityAddTraits(selected ? .isSelected : [])
+        .padding(.vertical, 7)
+        .padding(.horizontal, 4)
+        .background(picked ? Color.accentColor.opacity(0.055) : .clear, in: RoundedRectangle(cornerRadius: 5))
     }
 
     private func state(for row: Row) -> String {
@@ -231,17 +324,15 @@ struct IntradayTBoardView: View {
         return row.record.direction == .reverse ? tCopy("待买回", "Awaiting buy") : tCopy("待卖出", "Awaiting sell")
     }
 
-    private func quoteNote(for row: Row) -> String {
+    private func quoteNote(for row: Row) -> String? {
         let snap = row.snapshot
         if snap.needsReview { return tCopy("核对成交", "Check fills") }
         if row.record.lockedPrice != nil { return tCopy("锁价未入账", "Estimate only") }
         if row.isCompleted { return snap.feesPending ? tCopy("费用待核", "Check fees") : tCopy("已入账", "Booked") }
         switch snap.quoteStatus {
-        case .unavailable: return tCopy("待报价", "No quote")
-        case .stale: return tCopy("延迟或过期", "Delayed or stale")
-        case .reference: return tCopy("休市参考", "Reference")
+        case .unavailable, .stale, .reference: return nil
         case .live:
-            guard let gap = snap.amountToTarget else { return tCopy("目标未设", "No target") }
+            guard let gap = snap.amountToTarget else { return nil }
             if gap == 0 { return tCopy("已到目标", "At target") }
             return (row.record.direction == .reverse ? tCopy("再跌 ", "Down ") : tCopy("再涨 ", "Up "))
                 + tPrice(gap, digits: row.record.security.decimals)
@@ -258,21 +349,44 @@ private struct IntradayTAddForm: View {
     @Environment(AppState.self) private var appState
     let account: BrokerageAccountID
     @State private var error: String?
+    @State private var response: (request: SearchRequest, matches: [SymbolInfo]?)?
+    @State private var retry = 0
+
+    private struct SearchRequest: Equatable {
+        let query: String
+        let retry: Int
+    }
 
     var body: some View {
         @Bindable var board = appState.intradayT
-        let candidates = board.candidates(for: account)
+        let query = board.draftSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let request = SearchRequest(query: query, retry: retry)
+        let choices = board.candidates(for: account)
         VStack(alignment: .leading, spacing: 6) {
-            if candidates.isEmpty {
-                Text(tCopy("先在自选添加沪深股票或 ETF。", "Add a mainland stock or ETF to your watchlist first."))
-                    .font(.caption).foregroundStyle(.secondary)
-            } else {
+            if !query.isEmpty {
+                results(for: request, board: board)
+            } else if let selected = board.draftSearchSelection, selected.symbol == board.addSymbol {
+                HStack {
+                    Text(selected.resolvedDisplayName + " · " + selected.symbol.displayCode).lineLimit(1)
+                    Spacer()
+                    Button(tCopy("换标的", "Change")) {
+                        board.draftSearchSelection = nil
+                        board.addSymbol = nil
+                    }
+                }
+            } else if !choices.isEmpty {
                 Picker(tCopy("标的", "Symbol"), selection: $board.addSymbol) {
                     Text(tCopy("选择标的", "Select a symbol")).tag(nil as SymbolID?)
-                    ForEach(candidates) { item in
+                    ForEach(choices) { item in
                         Text(item.resolvedDisplayName + " · " + item.symbol.displayCode).tag(Optional(item.symbol))
                     }
                 }
+            } else {
+                Text(tCopy("输入股票或 ETF 的代码或名称。", "Enter a mainland stock or ETF code or name."))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            if query.isEmpty && board.addSymbol != nil {
                 Picker(tCopy("方向", "Direction"), selection: $board.draftDirection) {
                     Text(tCopy("正 T · 先买后卖", "Buy first")).tag(IntradayTDirection.forward)
                     Text(tCopy("倒 T · 先卖后买", "Sell first")).tag(IntradayTDirection.reverse)
@@ -288,12 +402,67 @@ private struct IntradayTAddForm: View {
                         .labelsHidden().accessibilityLabel(tCopy("首笔日期", "First date"))
                     Spacer()
                     Button(tCopy("添加测算", "Add estimate")) { add(board) }.buttonStyle(.borderedProminent)
-                        .disabled(board.addSymbol == nil)
                 }
             }
             if let error { Text(error).font(.caption2).foregroundStyle(.red) }
         }
-        .padding(8).background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 7))
+        .padding(8).frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 7))
+        .task(id: request) { await search(request, board: board) }
+    }
+
+    @ViewBuilder
+    private func results(for request: SearchRequest, board: IntradayTBoardStore) -> some View {
+        if request.query.count > 64 {
+            Text(tCopy("请输入较短的名称或代码。", "Enter a shorter name or code.")).font(.caption).foregroundStyle(.secondary)
+        } else if let response, response.request == request {
+            if let matches = response.matches {
+                if matches.isEmpty {
+                    Text(tCopy("未找到沪深股票或 ETF。", "No mainland stocks or ETFs found."))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                ForEach(matches) { info in
+                    Button {
+                        board.draftSearchSelection = info
+                        board.addSymbol = info.symbol
+                        board.draftSearchQuery = ""
+                        error = nil
+                    } label: {
+                        HStack {
+                            Text(info.resolvedDisplayName).lineLimit(1)
+                            Spacer()
+                            Text(info.symbol.displayCode).monospacedDigit().foregroundStyle(.secondary)
+                            Image(systemName: "plus").foregroundStyle(Color.accentColor)
+                        }.frame(minHeight: 25)
+                    }.buttonStyle(.pressable)
+                }
+            } else {
+                HStack {
+                    Text(tCopy("查询失败", "Search failed")).foregroundStyle(.secondary)
+                    Spacer()
+                    Button(tCopy("重试", "Retry")) { retry += 1 }
+                }.font(.caption)
+            }
+        } else {
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text(tCopy("正在查找标的", "Searching")).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func search(_ request: SearchRequest, board: IntradayTBoardStore) async {
+        guard !request.query.isEmpty, request.query.count <= 64 else { return }
+        do {
+            try await Task.sleep(for: .milliseconds(220))
+            let results = try await appState.search(request.query)
+            try Task.checkCancellation()
+            var seen: Set<SymbolID> = []
+            let supported = results.filter { board.security(for: $0) != nil && seen.insert($0.symbol).inserted }
+            response = (request, Array(supported.prefix(6)))
+        } catch {
+            if !Task.isCancelled { response = (request, nil) }
+        }
     }
 
     private func add(_ board: IntradayTBoardStore) {
@@ -304,7 +473,7 @@ private struct IntradayTAddForm: View {
         }
         do {
             try board.add(account: account, symbol: symbol, direction: board.draftDirection,
-                          firstPrice: price, quantity: quantity, date: board.draftDate)
+                          firstPrice: price, quantity: quantity, date: board.draftDate, searchResult: board.draftSearchSelection)
         } catch { self.error = error.localizedDescription }
     }
 }
@@ -341,12 +510,6 @@ private struct IntradayTRowEditor: View {
             }.foregroundStyle(Color.accentColor).fontWeight(.semibold)
             if snapshot.openQuantity > 0 && !snapshot.needsReview {
                 targets
-                if board.fees(for: record.account, kind: record.security) == nil,
-                   let price = record.lockedPrice ?? (snapshot.quoteStatus == .live ? snapshot.quotePrice : nil) {
-                    let spread = record.direction == .reverse ? snapshot.firstPrice - price : price - snapshot.firstPrice
-                    Text(tCopy("毛价差金额", "Gross spread") + " " + tMoney(spread * Decimal(snapshot.openQuantity)))
-                        .foregroundStyle(.secondary)
-                }
             }
             if record.direction == .forward && snapshot.openQuantity > 0 {
                 Text(record.security == .stock
@@ -398,7 +561,7 @@ private struct IntradayTRowEditor: View {
                 }
             }
             DisclosureGroup(board.fees(for: record.account, kind: record.security) == nil
-                            ? tCopy("费率待配置", "Set estimated fees") : tCopy("估算费率", "Estimated fees")) {
+                            ? tCopy("参考费率", "Reference fees") : tCopy("账户费率", "Account fees")) {
                 if let estimate = snapshot.estimatedFees {
                     Text(tCopy("本次余量估算费用", "Estimated fees on open units") + " " + tMoney(estimate))
                         .foregroundStyle(.secondary)
@@ -561,7 +724,7 @@ private struct IntradayTFeeEditor: View {
                 feeField(tCopy("过户费 %", "Transfer %"), text: $transfer)
             }
             HStack {
-                Button(tCopy("清除费率", "Clear")) { save(nil) }
+                Button(tCopy("恢复参考费率", "Use reference fees")) { save(nil) }
                 Spacer()
                 Button(tCopy("保存费率", "Save")) {
                     guard let commission = tDecimal(commission), let minimum = tDecimal(minimum),
@@ -585,12 +748,12 @@ private struct IntradayTFeeEditor: View {
     }
 
     private func load() {
-        let fees = appState.intradayT.fees(for: record.account, kind: record.security)
-        func string(_ value: Decimal?) -> String { value.map { NSDecimalNumber(decimal: $0).stringValue } ?? "" }
-        commission = string(fees.map { $0.commissionRate * 100 })
-        minimum = string(fees?.minimumCommission)
-        tax = string(fees.map { $0.sellTaxRate * 100 })
-        transfer = string(fees.map { $0.transferRate * 100 })
+        let fees = appState.intradayT.fees(for: record.account, kind: record.security) ?? .reference(for: record.security)
+        func string(_ value: Decimal) -> String { NSDecimalNumber(decimal: value).stringValue }
+        commission = string(fees.commissionRate * 100)
+        minimum = string(fees.minimumCommission)
+        tax = string(fees.sellTaxRate * 100)
+        transfer = string(fees.transferRate * 100)
     }
 
     private func save(_ fees: IntradayTFees?) {

@@ -42,4 +42,12 @@ struct IntradayTCalculationTests {
         #expect(second == Decimal(string: "3.34"))
         #expect(first + second + third == 10)
     }
+
+    @Test func referenceFeesUseSeparateStockAndETFProfiles() {
+        let stock = IntradayTFees.reference(for: .stock)
+        let etf = IntradayTFees.reference(for: .etf)
+        #expect(stock.sellTaxRate == Decimal(string: "0.0005"))
+        #expect(etf.sellTaxRate == 0 && etf.transferRate == 0)
+        #expect(stock.minimumCommission == etf.minimumCommission)
+    }
 }

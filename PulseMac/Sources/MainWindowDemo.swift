@@ -196,7 +196,8 @@ enum MainWindowDemo {
     static func search(_ query: String) -> [SymbolInfo] {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !needle.isEmpty else { return [] }
-        return infos.filter {
+        let tBoardFixture = SymbolInfo(symbol: SymbolID(market: .sh, code: "588007"), name: "示例独立 ETF", type: .etf)
+        return (infos + [tBoardFixture]).filter {
             $0.name.localizedCaseInsensitiveContains(needle)
                 || $0.symbol.displayCode.localizedCaseInsensitiveContains(needle)
         }

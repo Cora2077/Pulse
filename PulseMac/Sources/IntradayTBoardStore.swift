@@ -12,6 +12,7 @@ struct IntradayTRecord: Codable, Equatable, Identifiable {
     var account: BrokerageAccountID
     var symbol: SymbolID
     var security: IntradayTSecurity
+    var displayName: String?
     var direction: IntradayTDirection
     var firstPrice: Decimal
     var quantity: Int
@@ -31,11 +32,15 @@ struct IntradayTSnapshot {
     var firstDate: Date
     var openQuantity: Int
     var pairedQuantity = 0
+    var realizedGross: Decimal?
     var realizedNet: Decimal?
     var realizedTodayNet: Decimal?
     var pendingFeeFillsToday = 0
     var estimatedNet: Decimal?
+    var estimatedGross: Decimal?
     var estimatedFees: Decimal?
+    var spreadPercent: Decimal?
+    var usesReferenceFees = false
     var breakEven: Decimal?
     var targetExitPrice: Decimal?
     var netAtTarget: Decimal?
@@ -79,14 +84,18 @@ final class IntradayTBoardStore {
     let archiveIsUnreadable: Bool
     var isVisible = false
     var expandedID: UUID?
+    var recentlyAddedID: UUID?
     var addSymbol: SymbolID?
     var isAdding = false
     var showsCompleted = false
+    var pickedIDs: Set<UUID> = []
     var recordedFillNotice: String?
     var draftDirection: IntradayTDirection = .reverse
     var draftFirstPrice = ""
     var draftQuantity = ""
     var draftDate = Date.now
+    var draftSearchQuery = ""
+    var draftSearchSelection: SymbolInfo?
 
     init(defaults: UserDefaults, watchlist: WatchlistStore, shared: SharedWatchlist) {
         self.defaults = defaults
@@ -107,18 +116,26 @@ final class IntradayTBoardStore {
     }
 
     func security(for item: WatchItem) -> IntradayTSecurity? {
-        let code = item.symbol.code
-        guard item.symbol.market.isChinaA, item.supportsPosition,
+        security(symbol: item.symbol, type: item.resolvedInstrumentType)
+    }
+
+    func security(for info: SymbolInfo) -> IntradayTSecurity? {
+        security(symbol: info.symbol, type: info.type)
+    }
+
+    private func security(symbol: SymbolID, type: InstrumentType?) -> IntradayTSecurity? {
+        let code = symbol.code
+        guard symbol.market.isChinaA, symbol.indexID == nil, symbol.sectorIndex == nil,
               code.utf8.count == 6, code.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
-        switch item.resolvedInstrumentType {
+        switch type {
         case .equity: return .stock
         case .etf: return .etf
         case nil:
             // Old self-selected rows may predate instrument metadata. Limit this
             // fallback to local equity and ETF code ranges.
-            let prefixes = item.symbol.market == .sh ? ["60", "68"] : ["00", "30"]
+            let prefixes = symbol.market == .sh ? ["60", "68"] : ["00", "30"]
             if prefixes.contains(where: { code.hasPrefix($0) }) { return .stock }
-            let etfPrefixes = item.symbol.market == .sh ? ["51", "56", "58"] : ["159"]
+            let etfPrefixes = symbol.market == .sh ? ["51", "56", "58"] : ["159"]
             return etfPrefixes.contains(where: { code.hasPrefix($0) }) ? .etf : nil
         default: return nil
         }
@@ -135,17 +152,21 @@ final class IntradayTBoardStore {
     }
 
     func add(account: BrokerageAccountID, symbol: SymbolID, direction: IntradayTDirection,
-             firstPrice: Decimal, quantity: Int, date: Date) throws {
-        guard let item = candidates(for: account).first(where: { $0.symbol == symbol }),
-              let security = security(for: item), security.ticks(at: firstPrice) != nil,
+             firstPrice: Decimal, quantity: Int, date: Date, searchResult: SymbolInfo? = nil) throws {
+        let item = candidates(for: account).first { $0.symbol == symbol }
+        let searchResult = searchResult.flatMap { $0.symbol == symbol ? $0 : nil }
+        guard let security = item.flatMap({ self.security(for: $0) }) ?? searchResult.flatMap({ self.security(for: $0) }),
+              security.ticks(at: firstPrice) != nil,
               IntradayTCalculation.isQuantity(quantity), date.timeIntervalSince1970.isFinite else { throw Failure.invalidInput }
-        let record = IntradayTRecord(account: account, symbol: symbol, security: security, direction: direction,
+        let record = IntradayTRecord(account: account, symbol: symbol, security: security,
+                                    displayName: item?.resolvedDisplayName ?? searchResult?.resolvedDisplayName, direction: direction,
                                     firstPrice: firstPrice, quantity: quantity, date: date)
         var next = archive
         next.records.append(record)
         try save(next)
         showsCompleted = false
-        expandedID = record.id
+        expandedID = nil
+        recentlyAddedID = record.id
         cancelAdding()
     }
 
@@ -156,6 +177,8 @@ final class IntradayTBoardStore {
         draftFirstPrice = ""
         draftQuantity = ""
         draftDate = .now
+        draftSearchQuery = ""
+        draftSearchSelection = nil
     }
 
     func open(_ symbol: SymbolID, account: BrokerageAccountID) {
@@ -192,6 +215,7 @@ final class IntradayTBoardStore {
         var next = archive
         next.records.removeAll { $0.id == id }
         try save(next)
+        pickedIDs.remove(id)
         if expandedID == id { expandedID = nil }
     }
 
@@ -356,11 +380,13 @@ final class IntradayTBoardStore {
                 let firstFee = actualFee(first, record: record, quantity: quantity, offset: result.pairedQuantity)
                 let secondFee = actualFee(second, record: record, quantity: quantity)
                 let isToday = Calendar.current.isDate(second.date, inSameDayAs: now)
+                let delta = record.direction == .reverse ? result.firstPrice - secondPrice : secondPrice - result.firstPrice
+                let gross = delta * Decimal(quantity)
                 result.openQuantity -= quantity
                 result.pairedQuantity += quantity
+                result.realizedGross = (result.realizedGross ?? 0) + gross
                 if let firstFee, let secondFee {
-                    let delta = record.direction == .reverse ? result.firstPrice - secondPrice : secondPrice - result.firstPrice
-                    let net = delta * Decimal(quantity) - firstFee - secondFee
+                    let net = gross - firstFee - secondFee
                     result.realizedNet = (result.realizedNet ?? 0) + net
                     if isToday {
                         result.realizedTodayNet = (result.realizedTodayNet ?? 0) + net
@@ -372,7 +398,9 @@ final class IntradayTBoardStore {
             }
         }
         guard result.openQuantity > 0 else { return result }
-        let fees = fees(for: record.account, kind: record.security)
+        let configuredFees = fees(for: record.account, kind: record.security)
+        let fees = configuredFees ?? .reference(for: record.security)
+        result.usesReferenceFees = configuredFees == nil
         let firstFee = first.flatMap {
             actualFee($0, record: record, quantity: result.openQuantity, offset: result.pairedQuantity)
         }
@@ -386,10 +414,13 @@ final class IntradayTBoardStore {
             IntradayTCalculation.exitPrice(direction: record.direction, security: record.security, entry: entry,
                                            quantity: count, fees: fees, targetNet: net, actualFirstFee: firstFee)
         }
-        if let price = record.lockedPrice ?? (result.quoteStatus == .live ? result.quotePrice : nil),
+        let hasUsableQuote = result.quoteStatus == .live || result.quoteStatus == .reference
+        if let price = record.lockedPrice ?? (hasUsableQuote ? result.quotePrice : nil),
            let estimate = evaluation(price) {
             result.estimatedNet = estimate.net
+            result.estimatedGross = estimate.gross
             result.estimatedFees = estimate.fees
+            result.spreadPercent = estimate.gross / Decimal(count) / entry * 100
         }
         result.breakEven = exitPrice(for: 0)
         result.netAtTarget = record.targetPrice.flatMap { evaluation($0)?.net }

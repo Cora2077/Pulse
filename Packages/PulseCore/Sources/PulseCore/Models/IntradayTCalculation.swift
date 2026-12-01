@@ -37,6 +37,12 @@ public struct IntradayTFees: Codable, Equatable, Sendable {
         self.transferRate = transferRate
     }
 
+    public static func reference(for security: IntradayTSecurity) -> IntradayTFees {
+        IntradayTFees(commissionRate: Decimal(25) / 100_000, minimumCommission: 5,
+                      sellTaxRate: security == .stock ? Decimal(5) / 10_000 : 0,
+                      transferRate: security == .stock ? Decimal(1) / 100_000 : 0)
+    }
+
     public var isValid: Bool {
         [commissionRate, sellTaxRate, transferRate].allSatisfy { !$0.isNaN && $0 >= 0 && $0 <= Decimal(1) / 10 }
             && !minimumCommission.isNaN && minimumCommission >= 0 && minimumCommission <= 100_000

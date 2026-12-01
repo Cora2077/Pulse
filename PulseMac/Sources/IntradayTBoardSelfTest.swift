@@ -21,14 +21,15 @@ enum IntradayTBoardSelfTest {
         try board.setFees(estimatedFees, account: account, kind: .stock)
         try board.setFees(estimatedFees, account: account, kind: .etf)
         try board.add(account: account, symbol: stock, direction: .reverse, firstPrice: 10.2, quantity: 400, date: now)
-        let recordID = try require(board.expandedID, "new row focuses in its account")
+        let recordID = try require(board.recentlyAddedID, "new row focuses in its account")
+        try expect(board.expandedID == nil, "new row leaves results unobstructed")
         var record = try require(board.records(for: account).first, "new record")
         record.targetPrice = Decimal(string: "10.05")
         record.targetNet = 50
         try board.update(record)
         var quote = Quote(symbol: stock, price: 10.1, previousClose: 10.15, timestamp: now, marketState: .regular)
         var result = board.snapshot(for: record, quote: quote, now: now)
-        try expect(result.quoteStatus == .live && result.estimatedNet == 30, "live pre-fee and post-fee result")
+        try expect(result.quoteStatus == .live && result.estimatedGross == 40 && result.estimatedNet == 30, "live pre-fee and post-fee result")
         try expect(result.breakEven == Decimal(string: "10.17") && result.targetExitPrice == Decimal(string: "10.05"), "target reverse solver")
         quote.timestamp = now.addingTimeInterval(-121)
         result = board.snapshot(for: record, quote: quote, now: now)
@@ -75,9 +76,23 @@ enum IntradayTBoardSelfTest {
         try expect(reopened.records(for: account) == board.records(for: account), "persisted records")
         try expect(reopened.fees(for: account, kind: .etf) == estimatedFees, "persisted fees")
 
+        let discovered = try require(MainWindowDemo.search("588007").first, "external ETF search result")
+        try expect(!board.candidates(for: account).contains { $0.symbol == discovered.symbol }, "search fixture starts outside the watchlist")
+        try board.add(account: account, symbol: discovered.symbol, direction: .forward,
+                      firstPrice: 1, quantity: 1_000, date: now, searchResult: discovered)
+        let searchRow = try require(board.records(for: account).first { $0.symbol == discovered.symbol }, "search result is stored")
+        try expect(searchRow.displayName == discovered.name && board.position(for: searchRow) == nil,
+                   "search adds a board record without adding a watchlist position")
+        try board.setFees(nil, account: account, kind: .etf)
+        let outsideQuote = Quote(symbol: discovered.symbol, price: 1.05, previousClose: 1.1, timestamp: now)
+        let referenced = board.snapshot(for: searchRow, quote: outsideQuote, now: now)
+        try expect(referenced.estimatedGross == 50 && referenced.estimatedNet == 40 && referenced.usesReferenceFees,
+                   "reference ETF fee makes both amounts visible before configuring fees")
+
         board.isVisible = true
         board.showsCompleted = false
-        board.expandedID = recordID
+        board.expandedID = nil
+        board.pickedIDs = [recordID]
         quote.timestamp = .now
         state.market.apply(quotes: [quote, Quote(symbol: etf, price: 1.030, previousClose: 1.032, timestamp: .now)])
         if CommandLine.arguments.contains("--export-render-base64") {
