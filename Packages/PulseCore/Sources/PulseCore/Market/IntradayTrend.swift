@@ -383,12 +383,12 @@ public struct IntradayTrendSnapshot: Sendable, Hashable {
     public let session: IntradayTradingSession
     public let candles: [Candle]
 
-    public init(candles: [Candle], market: Market, includesExtendedHours: Bool = false) {
+    public init(candles: [Candle], market: Market, includesExtendedHours: Bool = false, now: Date = .now) {
         // Providers return ascending series; only pay for a sort when one actually arrives unordered.
         var sorted = candles
         if !sorted.isSortedByTime { sorted.sort { $0.time < $1.time } }
         let extended = includesExtendedHours && market == .us
-        let session = Self.anchorSession(for: sorted, market: market, includesExtendedHours: extended)
+        let session = Self.anchorSession(for: sorted, market: market, includesExtendedHours: extended, now: now)
         self.session = session
         self.candles = sorted.filter { session.contains($0.time) }
     }
@@ -405,13 +405,14 @@ public struct IntradayTrendSnapshot: Sendable, Hashable {
     private static func anchorSession(
         for sorted: [Candle],
         market: Market,
-        includesExtendedHours: Bool
+        includesExtendedHours: Bool,
+        now: Date
     ) -> IntradayTradingSession {
         func frame(_ date: Date) -> IntradayTradingSession {
             IntradayTradingSession(market: market, referenceDate: date,
                                    includesExtendedHours: includesExtendedHours)
         }
-        guard var probe = sorted.last?.time else { return frame(.now) }
+        guard var probe = sorted.last?.time else { return frame(now) }
         for _ in 0..<6 {
             let candidate = frame(probe)
             let lower = (candidate.preOpen ?? candidate.open).addingTimeInterval(-60)

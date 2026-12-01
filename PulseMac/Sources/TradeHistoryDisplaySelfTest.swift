@@ -21,7 +21,7 @@ enum TradeHistoryDisplaySelfTest {
             var sourceSell = try require(store.item(for: symbol)?.plans.first { $0.kind == .sell })
             sourceSell.price = 226
             guard store.setTradePlan(sourceSell, for: symbol) else { return false }
-            let added = try store.withBrokerageAccount(.financing) {
+            let added = store.withBrokerageAccount(.financing) {
                 store.setTradePlan(TradePlan(id: sourceSell.id, kind: .sell, price: 225, quantity: 3), for: symbol)
             }
             guard added else { return false }

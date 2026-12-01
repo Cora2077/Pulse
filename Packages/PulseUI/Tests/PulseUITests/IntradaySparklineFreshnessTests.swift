@@ -62,6 +62,10 @@ struct IntradaySparklineFreshnessTests {
         #expect(result.quotePoint?.time == at(9, 31))
         let empty = geometry([], quote(at(10)))
         #expect(empty.points.count == 1)
+        #expect(empty.quotePoint?.time == at(10))
+        let delayedEmpty = geometry([], quote(at(10)), now: at(10, 5))
+        #expect(delayedEmpty.points.count == 1)
+        #expect(delayedEmpty.quotePoint?.time == at(10))
     }
 
     @Test("Invalid, future, after-hours and lunchtime samples cannot extend a regular curve")

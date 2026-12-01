@@ -48,7 +48,9 @@ struct IntradayTBoardView: View {
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 15)) { context in
-            content(at: context.date)
+            // Quotes can refresh every 1–3s between timeline ticks; using the later
+            // clock avoids treating newly arrived live quotes as future timestamps.
+            content(at: max(context.date, Date.now))
         }
     }
 
@@ -180,8 +182,8 @@ struct IntradayTBoardView: View {
         var id: UUID { record.id }
         var isCompleted: Bool { snapshot.isCompleted(record) }
         var isPaired: Bool { isCompleted && record.lockedPrice == nil }
-        var gross: Decimal? { isPaired ? snapshot.realizedGross : snapshot.estimatedGross }
-        var net: Decimal? { isPaired ? snapshot.realizedNet : snapshot.estimatedNet }
+        var gross: Decimal? { snapshot.displayedGross(for: record) }
+        var net: Decimal? { snapshot.displayedNet(for: record) }
     }
 
     private var accountLine: some View {
@@ -308,7 +310,7 @@ struct IntradayTBoardView: View {
         let snapshot = row.snapshot
         let expanded = board.expandedID == row.id
         let picked = board.pickedIDs.contains(row.id)
-        let quantity = row.isPaired ? snapshot.pairedQuantity : snapshot.openQuantity
+        let quantity = snapshot.displayedQuantity(for: record)
         let title = record.displayName ?? appState.displayName(for: record.symbol)
         let detail = [state(for: row), quoteNote(for: row)].compactMap { $0 }.joined(separator: " · ")
         return HStack(alignment: .top, spacing: 7) {
@@ -365,7 +367,7 @@ struct IntradayTBoardView: View {
                                     .foregroundStyle(netColor(row.gross)).lineLimit(1).minimumScaleFactor(0.7)
                             }
                             HStack(spacing: 5) {
-                                if let spread = snapshot.spreadPercent {
+                                if let spread = snapshot.displayedSpreadPercent(for: record) {
                                     Text(tCopy("价差 ", "Spread ") + PriceFormatter.percent(NSDecimalNumber(decimal: spread).doubleValue))
                                         .foregroundStyle(.secondary)
                                 }
@@ -373,7 +375,7 @@ struct IntradayTBoardView: View {
                                     Text(snapshot.usesReferenceFees ? tCopy("参考净", "Ref. net") : tCopy("净", "Net"))
                                         .foregroundStyle(.secondary)
                                     Text(tMoney(row.net)).foregroundStyle(netColor(row.net))
-                                } else if row.isPaired && snapshot.feesPending {
+                                } else if row.isCompleted && snapshot.feesPending {
                                     Text(tCopy("净额待核", "Net unverified")).foregroundStyle(.secondary)
                                 }
                             }
@@ -446,7 +448,11 @@ struct IntradayTBoardView: View {
 
     private func state(for row: Row) -> String? {
         if row.snapshot.needsReview { return tCopy("待核对", "Review") }
-        if row.record.lockedPrice != nil { return tCopy("锁价未入账", "Estimate only") }
+        if row.record.lockedPrice != nil {
+            return row.snapshot.pairedQuantity > 0
+                ? tCopy("部分入账 · 余量锁价", "Partly paired · locked")
+                : tCopy("锁价未入账", "Estimate only")
+        }
         if row.isCompleted { return row.snapshot.feesPending ? tCopy("费用待核", "Check fees") : tCopy("已配对", "Paired") }
         if row.snapshot.pairedQuantity > 0 { return tCopy("部分成交", "Partly paired") }
         return nil

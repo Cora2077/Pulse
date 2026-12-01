@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        package: [PulseCore, PulseUI]
+        package: [PulseCore, PulseUI, PulseSync, PulseMobile, PulseActivity]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -36,6 +36,17 @@ jobs:
           swift --version
       - name: Run offline package regressions
         run: swift test --disable-sandbox --package-path Packages/${{ matrix.package }}
+
+  push-bridge:
+    name: PulsePushBridge tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Run push bridge regressions
+        run: node --test Services/PulsePushBridge/test/*.test.js
 
   macos-compile:
     name: macOS compile

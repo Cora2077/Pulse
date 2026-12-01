@@ -711,7 +711,7 @@ struct TradingEventDetailSheet: View {
     }
 
     private var canSaveLink: Bool {
-        guard let plan = selectedPlan else { return false }
+        guard selectedPlan != nil else { return false }
         if selectedConditionID == nil {
             return !newConditionTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }

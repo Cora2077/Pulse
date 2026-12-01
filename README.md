@@ -49,6 +49,7 @@ FFF 基于开源 [Pulse](https://github.com/fatwang2/Pulse) 改造，是一个**
 | --- | --- |
 | **[文档索引](docs/README.md)** | **全部文档的入口，按设计和审计分类** |
 | [图表工具设计](docs/design/chart-tools.md) | 画线、测量、计划自动画线、双轴与吸附 |
+| [做 T 看板设计](docs/design/intraday-t-board.md) | 菜单栏盘中做 T 测算、保本与目标价互算、锁价与成交关联 |
 | [仓位资金来源](docs/design/funding-source.md) | 普通资金／融资／未标注作为份额属性 |
 | [账户归属重构](docs/design/ownership-refactor.md) | 真实账本归属、待确认历史与跨账户成交 |
 | [整体交易流程](docs/design/system-experience.md) | 工作台、资金与仓位池、计划台账、复盘衔接 |

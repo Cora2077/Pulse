@@ -21,7 +21,8 @@ struct IntradaySparklineGeometry {
 
     init(candles: [Candle], market: Market, includesExtendedHours: Bool = false,
          sharedAxis: IntradaySharedAxis? = nil, liveQuote: Quote? = nil, now: Date = .now) {
-        let trend = IntradayTrendSnapshot(candles: candles, market: market, includesExtendedHours: includesExtendedHours)
+        let trend = IntradayTrendSnapshot(candles: candles, market: market,
+                                          includesExtendedHours: includesExtendedHours, now: now)
         let quote = liveQuote.flatMap { quote -> Quote? in
             guard quote.symbol.market == market, quote.price.isFinite, quote.price > 0,
                   quote.timestamp.timeIntervalSince(now) <= 60,
@@ -32,8 +33,9 @@ struct IntradaySparklineGeometry {
                 || (atBoundary && TradingCalendar.state(of: market, at: quote.timestamp.addingTimeInterval(-1)) == .regular)
             return regular && frame.contains(quote.timestamp) ? quote : nil
         }
-        // A new trading day's quote must not be joined onto yesterday's curve.
-        let frame = quote.map { $0.timestamp > trend.session.close
+        // A new trading day's quote (or a cold start with no bars) anchors its own session
+        // rather than joining onto yesterday's curve or falling back to wall-clock `.now`.
+        let frame = quote.map { (trend.candles.isEmpty || $0.timestamp > trend.session.close)
             ? IntradayTradingSession(market: market, referenceDate: $0.timestamp, includesExtendedHours: includesExtendedHours)
             : trend.session } ?? trend.session
         session = frame

@@ -2573,7 +2573,7 @@ public final class WatchlistStore {
             throw PositionAllocationError.itemNotFound(symbol)
         }
         let current = try currentPositionAllocation(for: item, expectedRevision: expectedRevision)
-        guard let index = current.portions.firstIndex(where: { $0.id == portionID }) else {
+        guard current.portions.contains(where: { $0.id == portionID }) else {
             throw PositionAllocationError.unknownPortion(portionID)
         }
         // Only the actual enclosing account is a no-op; legacy labels cannot

@@ -190,18 +190,21 @@ actor MCPHTTPListener {
         }
     }
 
+    private static let singleValueHeaderNames: Set<String> = [
+        "origin", "authorization", "content-length", "host", "transfer-encoding"
+    ]
+
     /// Path, Origin, and bearer checks run here so an unauthenticated request
     /// never reaches the MCP transport.
     private func gate(_ raw: ParsedRequest) async -> HTTPResponse {
         guard raw.path == "/mcp" else {
             return .error(statusCode: 404, MCPError.invalidRequest("Not Found"))
         }
-        if let origin = raw.headers.first(where: { $0.key.lowercased() == "origin" })?.value,
+        if let origin = raw.headers["origin"],
            !Self.isLocalOrigin(origin) {
             return .error(statusCode: 403, MCPError.invalidRequest("Forbidden: non-local Origin"))
         }
-        let authorization = raw.headers.first { $0.key.lowercased() == "authorization" }?.value
-        guard let authorization,
+        guard let authorization = raw.headers["authorization"],
               Self.constantTimeEquals(authorization, "Bearer \(token)") else {
             return .error(
                 statusCode: 401,
@@ -218,7 +221,7 @@ actor MCPHTTPListener {
     }
 
     private static func isLocalOrigin(_ origin: String) -> Bool {
-        guard let host = URL(string: origin)?.host() else { return false }
+        guard let host = URL(string: origin)?.host()?.lowercased() else { return false }
         return host == "127.0.0.1" || host == "localhost" || host == "::1"
     }
 
@@ -279,16 +282,31 @@ actor MCPHTTPListener {
         var headers: [String: String] = [:]
         for line in lines where !line.isEmpty {
             guard let colon = line.firstIndex(of: ":") else { continue }
-            let name = String(line[line.startIndex..<colon]).trimmingCharacters(in: .whitespaces)
+            let name = String(line[line.startIndex..<colon]).trimmingCharacters(in: .whitespaces).lowercased()
             let value = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
-            headers[name] = value
+            guard !name.isEmpty else { continue }
+            if let existing = headers[name] {
+                if Self.singleValueHeaderNames.contains(name) {
+                    throw ListenerFailure(description: "Duplicate header: \(name)")
+                }
+                headers[name] = "\(existing), \(value)"
+            } else {
+                headers[name] = value
+            }
         }
 
-        let contentLength = headers
-            .first { $0.key.lowercased() == "content-length" }
-            .flatMap { Int($0.value) } ?? 0
-        guard contentLength >= 0, contentLength <= Self.maxBodyBytes else {
-            throw ListenerFailure(description: "Body too large")
+        guard headers["transfer-encoding"] == nil else {
+            throw ListenerFailure(description: "Unsupported Transfer-Encoding")
+        }
+
+        let contentLength: Int
+        if let rawLength = headers["content-length"] {
+            guard let parsed = Int(rawLength), parsed >= 0, parsed <= Self.maxBodyBytes else {
+                throw ListenerFailure(description: "Invalid Content-Length")
+            }
+            contentLength = parsed
+        } else {
+            contentLength = 0
         }
 
         var body = Data(buffer[headerEnd.upperBound...])

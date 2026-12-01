@@ -3176,7 +3176,7 @@ enum TacticalBoardSelfTest {
         ownPlan.fundingSource = .own
         var unmarkedPlan = TradePlan(kind: .buy, price: 35, quantity: 5, note: "虚构未标注买入")
         unmarkedPlan.fundingSource = .unmarked
-        var sellPlan = TradePlan(kind: .sell, price: 46, quantity: 15, note: "虚构卖出")
+        let sellPlan = TradePlan(kind: .sell, price: 46, quantity: 15, note: "虚构卖出")
         _ = store.setTradePlan(marginPlan, for: financingSymbol)
         _ = store.setTradePlan(ownPlan, for: financingSymbol)
         _ = store.setTradePlan(unmarkedPlan, for: financingSymbol)

@@ -55,6 +55,39 @@ struct IntradayTSnapshot {
     func isCompleted(_ record: IntradayTRecord) -> Bool {
         !needsReview && (openQuantity == 0 || record.lockedPrice != nil)
     }
+
+    func displayedQuantity(for record: IntradayTRecord) -> Int {
+        guard isCompleted(record) else { return openQuantity }
+        return record.lockedPrice != nil ? pairedQuantity + openQuantity : pairedQuantity
+    }
+
+    func displayedGross(for record: IntradayTRecord) -> Decimal? {
+        if isCompleted(record) && record.lockedPrice == nil { return realizedGross }
+        guard let estimatedGross else { return nil }
+        if record.lockedPrice != nil, let realizedGross {
+            return realizedGross + estimatedGross
+        }
+        return estimatedGross
+    }
+
+    func displayedNet(for record: IntradayTRecord) -> Decimal? {
+        if isCompleted(record) && record.lockedPrice == nil { return realizedNet }
+        guard let estimatedNet else { return nil }
+        if record.lockedPrice != nil, pairedQuantity > 0 {
+            guard !feesPending, let realizedNet else { return nil }
+            return realizedNet + estimatedNet
+        }
+        return estimatedNet
+    }
+
+    func displayedSpreadPercent(for record: IntradayTRecord) -> Decimal? {
+        if record.lockedPrice != nil, pairedQuantity > 0 {
+            let quantity = displayedQuantity(for: record)
+            guard quantity > 0, firstPrice > 0, let gross = displayedGross(for: record) else { return nil }
+            return gross / Decimal(quantity) / firstPrice * 100
+        }
+        return spreadPercent
+    }
 }
 
 @MainActor
@@ -420,9 +453,15 @@ final class IntradayTBoardStore {
         if next.records[index].lockedPrice == nil { showsCompleted = false }
     }
 
+    private static var marketCalendar: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = Market.sh.timeZone
+        return calendar
+    }
+
     private static func isSameOrLater(_ candidate: Date, than first: Date) -> Bool {
-        // The ledger records trade days; createdAt is the time of data entry.
-        Calendar.current.compare(candidate, to: first, toGranularity: .day) != .orderedAscending
+        // The ledger records trade days in China A-share market time; createdAt is data entry time.
+        marketCalendar.compare(candidate, to: first, toGranularity: .day) != .orderedAscending
     }
 
     func linkRecorded(_ fill: PositionTransaction, to id: UUID, leg: IntradayTLeg, account: BrokerageAccountID) {
@@ -446,7 +485,9 @@ final class IntradayTBoardStore {
             result.quotePrice = price
             if TradingCalendar.state(of: record.symbol.market, at: now) != .regular {
                 result.quoteStatus = .reference
-            } else if (quote.sourceDelay ?? 0) != 0 || !(0...120).contains(now.timeIntervalSince(quote.timestamp))
+            } else if (quote.sourceDelay ?? 0) != 0
+                        || quote.timestamp.timeIntervalSince(now) > 30
+                        || now.timeIntervalSince(quote.timestamp) > 120
                         || quote.marketState == .closed {
                 result.quoteStatus = .stale
             } else {
@@ -476,7 +517,7 @@ final class IntradayTBoardStore {
                 let quantity = allocation.quantity
                 let firstFee = actualFee(first, record: record, quantity: quantity, offset: result.pairedQuantity)
                 let secondFee = actualFee(second, record: record, quantity: quantity)
-                let isToday = Calendar.current.isDate(second.date, inSameDayAs: now)
+                let isToday = Self.marketCalendar.isDate(second.date, inSameDayAs: now)
                 let delta = record.direction == .reverse ? result.firstPrice - secondPrice : secondPrice - result.firstPrice
                 let gross = delta * Decimal(quantity)
                 result.openQuantity -= quantity

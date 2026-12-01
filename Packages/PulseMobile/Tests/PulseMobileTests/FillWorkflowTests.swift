@@ -207,7 +207,7 @@ struct FillWorkflowTests {
         // the stored record this draft does not describe, so the honest answer
         // is the conflict — the plan-existence question never gets to decide
         // what an already-written id means.
-        var otherPlan = FillDraft(
+        let otherPlan = FillDraft(
             symbol: draft.symbol, intent: draft.intent, planID: UUID(),
             kind: draft.kind, price: draft.price, quantity: draft.quantity,
             date: draft.date, fee: draft.fee,

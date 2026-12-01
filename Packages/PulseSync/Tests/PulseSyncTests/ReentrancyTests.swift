@@ -36,7 +36,6 @@ struct ReentrancyTests {
         let gate = TransportGate(parkAt: .fetch)
         await remote.installGate(gate)
 
-        let firstEdit = Fixtures.snapshotWithAddedSymbol(Fixtures.symbolB, base: base.snapshot)
         let secondEdit = Fixtures.snapshotWithAddedSymbol(Fixtures.symbolC, base: base.snapshot)
 
         // synchronize() starts, fetch parks inside the gate holding revision

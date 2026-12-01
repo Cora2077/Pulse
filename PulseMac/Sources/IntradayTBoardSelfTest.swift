@@ -34,7 +34,9 @@ enum IntradayTBoardSelfTest {
         quote.timestamp = now.addingTimeInterval(-121)
         result = board.snapshot(for: record, quote: quote, now: now)
         try expect(result.quoteStatus == .stale && result.estimatedNet == nil && result.netAtTarget == 50, "stale quote retains manual scenario")
-        quote.timestamp = now.addingTimeInterval(1)
+        quote.timestamp = now.addingTimeInterval(5)
+        try expect(board.snapshot(for: record, quote: quote, now: now).quoteStatus == .live, "minor clock skew stays live")
+        quote.timestamp = now.addingTimeInterval(31)
         try expect(board.snapshot(for: record, quote: quote, now: now).quoteStatus == .stale, "future quote cannot drive the estimate")
 
         let ledgerBeforeLock = watchlist.item(for: stock)?.transactions
@@ -91,6 +93,17 @@ enum IntradayTBoardSelfTest {
         result = board.snapshot(for: record, quote: nil, now: now)
         try expect(result.pairedQuantity == 200 && result.openQuantity == 200
             && result.realizedTodayNet == Decimal(string: "14.50"), "partial quantity and actual fees")
+        // Locking the open remainder combines paired realized amounts with the locked estimate.
+        try board.setEstimateLock(for: record.id, price: Decimal(string: "10.05"))
+        let partlyLocked = try require(board.records(for: account).first, "partially paired and locked record")
+        let combined = board.snapshot(for: partlyLocked, quote: nil, now: now)
+        try expect(combined.isCompleted(partlyLocked)
+                   && combined.displayedQuantity(for: partlyLocked) == 400
+                   && combined.displayedGross(for: partlyLocked) == 50
+                   && combined.displayedNet(for: partlyLocked) == 37,
+                   "partially paired locked row combines paired and locked amounts")
+        try board.setEstimateLock(for: record.id, price: nil)
+        record = try require(board.records(for: account).first, "unlocked partial record")
         do {
             try board.link(partial.id, to: record, leg: .second)
             throw Check.failed("duplicate fill reuse")

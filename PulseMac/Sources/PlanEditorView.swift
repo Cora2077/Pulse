@@ -1117,7 +1117,7 @@ struct PlanEditorView: View {
     /// would destroy a record nobody in this window ever saw. Both keep the
     /// draft open with the reason visible instead.
     private func requestDeletion() {
-        guard !didSave, accountMatchesDraft, let planID else { return }
+        guard !didSave, accountMatchesDraft, planID != nil else { return }
         guard let plan = existingPlan else {
             saveError = PulseLocalization.localizedString("plan.error.stale")
             saveErrorIsStale = true
