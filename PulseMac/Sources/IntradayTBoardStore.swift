@@ -49,6 +49,8 @@ struct IntradayTSnapshot {
     var quotePrice: Decimal?
     var quoteStatus: IntradayTQuoteStatus = .unavailable
     var amountToTarget: Decimal?
+    var exitPrice: Decimal?
+    var exitDate: Date?
     var needsReview = false
     var feesPending = false
 
@@ -332,6 +334,40 @@ final class IntradayTBoardStore {
         showsCompleted = price != nil
     }
 
+    @discardableResult
+    func flipDirection(from id: UUID, now: Date = .now) throws -> IntradayTRecord {
+        guard let source = archive.records.first(where: { $0.id == id }) else {
+            throw Failure.missingRecord
+        }
+        let current = snapshot(for: source, quote: nil, now: now)
+        guard current.isCompleted(source),
+              let exitPrice = current.exitPrice,
+              source.security.ticks(at: exitPrice) != nil,
+              IntradayTCalculation.isQuantity(source.quantity),
+              now.timeIntervalSince1970.isFinite else {
+            throw Failure.invalidInput
+        }
+        let flipped = IntradayTRecord(
+            account: source.account,
+            symbol: source.symbol,
+            security: source.security,
+            displayName: source.displayName,
+            direction: source.direction.opposite,
+            firstPrice: exitPrice,
+            quantity: source.quantity,
+            date: current.exitDate ?? now
+        )
+        var next = archive
+        next.records.append(flipped)
+        try save(next)
+        showsCompleted = false
+        expandedID = nil
+        editingID = nil
+        scrollTargetID = flipped.id
+        cancelAdding()
+        return flipped
+    }
+
     func remove(_ id: UUID) throws {
         var next = archive
         if let account = next.records.first(where: { $0.id == id })?.account {
@@ -501,6 +537,8 @@ final class IntradayTBoardStore {
             result.firstPrice = price
             result.firstDate = first.date
         }
+        var secondNotional = Decimal.zero
+        var latestSecondDate: Date?
         if record.hasLinkedFills {
             guard let first, used(first.id, matching: record) <= (Self.quantity(first) ?? 0) else {
                 result.needsReview = true
@@ -520,6 +558,8 @@ final class IntradayTBoardStore {
                 let isToday = Self.marketCalendar.isDate(second.date, inSameDayAs: now)
                 let delta = record.direction == .reverse ? result.firstPrice - secondPrice : secondPrice - result.firstPrice
                 let gross = delta * Decimal(quantity)
+                secondNotional += secondPrice * Decimal(quantity)
+                latestSecondDate = latestSecondDate.map { max($0, second.date) } ?? second.date
                 result.openQuantity -= quantity
                 result.pairedQuantity += quantity
                 result.realizedGross = (result.realizedGross ?? 0) + gross
@@ -535,7 +575,21 @@ final class IntradayTBoardStore {
                 }
             }
         }
+        if result.openQuantity == 0, result.pairedQuantity > 0 {
+            result.exitPrice = record.security.roundedPrice(secondNotional / Decimal(result.pairedQuantity))
+            result.exitDate = latestSecondDate
+            return result
+        }
         guard result.openQuantity > 0 else { return result }
+        if let locked = record.lockedPrice {
+            if result.pairedQuantity > 0 {
+                let totalQuantity = result.pairedQuantity + result.openQuantity
+                let combinedNotional = secondNotional + locked * Decimal(result.openQuantity)
+                result.exitPrice = record.security.roundedPrice(combinedNotional / Decimal(totalQuantity))
+            } else {
+                result.exitPrice = locked
+            }
+        }
         let configuredFees = fees(for: record.account, kind: record.security)
         let fees = configuredFees ?? .reference(for: record.security)
         result.usesReferenceFees = configuredFees == nil

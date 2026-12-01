@@ -50,4 +50,12 @@ struct IntradayTCalculationTests {
         #expect(etf.sellTaxRate == 0 && etf.transferRate == 0)
         #expect(stock.minimumCommission == etf.minimumCommission)
     }
+
+    @Test func directionOppositeAndTickRounding() throws {
+        #expect(IntradayTDirection.forward.opposite == .reverse)
+        #expect(IntradayTDirection.reverse.opposite == .forward)
+        #expect(IntradayTSecurity.stock.roundedPrice(try #require(Decimal(string: "10.075"))) == Decimal(string: "10.08"))
+        #expect(IntradayTSecurity.etf.roundedPrice(try #require(Decimal(string: "10.075"))) == Decimal(string: "10.075"))
+        #expect(IntradayTSecurity.stock.roundedPrice(try #require(Decimal(string: "0.001"))) == nil)
+    }
 }

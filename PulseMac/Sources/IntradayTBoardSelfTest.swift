@@ -64,6 +64,23 @@ enum IntradayTBoardSelfTest {
         } catch IntradayTBoardStore.Failure.missingRecord { }
         try board.edit(locked, expected: editedLock)
         try expect(watchlist.item(for: stock)?.transactions == ledgerBeforeLock, "quick lock does not touch the ledger")
+        // One-click flip from a locked reverse T starts an open forward T at the locked exit price.
+        let flippedFromLock = try board.flipDirection(from: recordID, now: now)
+        try expect(flippedFromLock.direction == .forward
+                   && flippedFromLock.firstPrice == exitPrice
+                   && flippedFromLock.quantity == locked.quantity
+                   && flippedFromLock.symbol == stock
+                   && flippedFromLock.account == account
+                   && !flippedFromLock.hasLinkedFills
+                   && !board.showsCompleted
+                   && board.scrollTargetID == flippedFromLock.id
+                   && board.records(for: account).contains(where: { $0.id == recordID && $0.lockedPrice == exitPrice }),
+                   "flipping a locked reverse T creates an open forward T and preserves the completed row")
+        do {
+            _ = try board.flipDirection(from: flippedFromLock.id, now: now)
+            throw Check.failed("incomplete open row should not flip")
+        } catch IntradayTBoardStore.Failure.invalidInput { }
+        try board.remove(flippedFromLock.id)
         try board.setEstimateLock(for: recordID, price: nil)
         try expect(!board.showsCompleted && board.draftExitPrices[recordID] == "10.05", "unlock returns to the open row with its last price")
         var correctedFirst = record
@@ -111,7 +128,17 @@ enum IntradayTBoardSelfTest {
         try board.link(final.id, to: record, leg: .second)
         record = try require(board.records(for: account).first, "completed record")
         result = board.snapshot(for: record, quote: nil, now: now)
-        try expect(result.pairedQuantity == 400 && result.openQuantity == 0 && result.realizedNet == 40, "two actual outgoing fills")
+        try expect(result.pairedQuantity == 400 && result.openQuantity == 0 && result.realizedNet == 40
+                   && result.exitPrice == Decimal(string: "10.08"), "two actual outgoing fills and tick-rounded exit average")
+        let flippedFromPaired = try board.flipDirection(from: recordID, now: now)
+        try expect(flippedFromPaired.direction == .forward
+                   && flippedFromPaired.firstPrice == Decimal(string: "10.08")
+                   && flippedFromPaired.quantity == 400
+                   && !flippedFromPaired.hasLinkedFills
+                   && board.snapshot(for: record, quote: nil, now: now).realizedNet == 40
+                   && !board.snapshot(for: record, quote: nil, now: now).needsReview,
+                   "flipping a paired record uses its fill average without over-reserving ledger fills")
+        try board.remove(flippedFromPaired.id)
         var invalidEdit = record
         invalidEdit.quantity = 100
         do {
@@ -161,6 +188,15 @@ enum IntradayTBoardSelfTest {
         let referenced = board.snapshot(for: searchRow, quote: outsideQuote, now: now)
         try expect(referenced.estimatedGross == 50 && referenced.estimatedNet == 40 && referenced.usesReferenceFees,
                    "reference ETF fee makes both amounts visible before configuring fees")
+        try board.setEstimateLock(for: searchRow.id, price: Decimal(string: "1.050"))
+        let flippedFromForward = try board.flipDirection(from: searchRow.id, now: now)
+        try expect(flippedFromForward.direction == .reverse
+                   && flippedFromForward.firstPrice == Decimal(string: "1.050")
+                   && flippedFromForward.security == .etf
+                   && flippedFromForward.quantity == 1_000,
+                   "flipping a completed forward ETF T creates an open reverse ETF T at the exit price")
+        try board.remove(flippedFromForward.id)
+        try board.setEstimateLock(for: searchRow.id, price: nil)
         try verifyReordering(state: state, account: account, group: groupID, at: now)
 
         board.isVisible = true

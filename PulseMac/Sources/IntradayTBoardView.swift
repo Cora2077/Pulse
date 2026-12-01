@@ -24,6 +24,7 @@ private func tDecimal(_ raw: String) -> Decimal? {
 
 private extension IntradayTDirection {
     var label: String { self == .reverse ? tCopy("倒 T", "Sell first") : tCopy("正 T", "Buy first") }
+    var flipLabel: String { self == .forward ? tCopy("转倒 T", "To sell first") : tCopy("转正 T", "To buy first") }
     var comparison: String { self == .reverse ? "≤ " : "≥ " }
 }
 
@@ -136,8 +137,8 @@ struct IntradayTBoardView: View {
                         if board.editingID == row.id {
                             IntradayTEditForm(record: row.record, route: $route)
                                 .padding(.horizontal, 5).padding(.bottom, 9)
-                        } else if row.record.lockedPrice != nil || (!row.isCompleted && !row.snapshot.needsReview) {
-                            IntradayTExitControls(record: row.record, quantity: row.snapshot.openQuantity, route: $route) {
+                        } else if row.isCompleted || !row.snapshot.needsReview {
+                            IntradayTExitControls(record: row.record, snapshot: row.snapshot, route: $route) {
                                 beginEditing(row.id)
                             }
                                 .padding(.leading, 29)
@@ -392,6 +393,9 @@ struct IntradayTBoardView: View {
         .padding(.bottom, 8)
         .padding(.horizontal, 4)
         .contextMenu {
+            if row.isCompleted, row.snapshot.exitPrice != nil {
+                Button(row.record.direction.flipLabel) { flip(row.record) }
+            }
             Button(tCopy("修改记录", "Edit record")) { beginEditing(row.id) }
             if ids.count > 1 {
                 Divider()
@@ -440,6 +444,15 @@ struct IntradayTBoardView: View {
             try withAnimation(reduceMotion ? nil : .snappy(duration: 0.18)) {
                 try board.move(ids[index], to: ids[target], within: ids, account: account)
             }
+            orderError = nil
+        } catch {
+            orderError = error.localizedDescription
+        }
+    }
+
+    private func flip(_ record: IntradayTRecord) {
+        do {
+            try board.flipDirection(from: record.id)
             orderError = nil
         } catch {
             orderError = error.localizedDescription
@@ -613,7 +626,7 @@ private struct IntradayTAddForm: View {
 private struct IntradayTExitControls: View {
     @Environment(AppState.self) private var appState
     let record: IntradayTRecord
-    let quantity: Int
+    let snapshot: IntradayTSnapshot
     @Binding var route: PopoverRoute
     let onEdit: () -> Void
     @State private var error: String?
@@ -622,16 +635,36 @@ private struct IntradayTExitControls: View {
     private var priceLabel: String {
         record.direction == .reverse ? tCopy("回补价", "Buy-back price") : tCopy("卖出价", "Sell price")
     }
+    private var completedPriceLabel: String {
+        if record.lockedPrice != nil {
+            return snapshot.pairedQuantity > 0 ? tCopy("均价", "Avg") : priceLabel
+        }
+        return record.secondFills.count > 1 ? tCopy("均价", "Avg") : tCopy("成交价", "Fill")
+    }
 
     var body: some View {
         let text = board.draftExitPrices[record.id] ?? ""
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
-                if let price = record.lockedPrice {
-                    Text(priceLabel + " " + tPrice(price, digits: record.security.decimals))
-                        .monospacedDigit().foregroundStyle(.secondary)
+                if snapshot.isCompleted(record) {
+                    if let price = snapshot.exitPrice ?? record.lockedPrice {
+                        Text(completedPriceLabel + " " + tPrice(price, digits: record.security.decimals))
+                            .monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
+                        Button(record.direction.flipLabel) { flip() }
+                            .help(tCopy(
+                                "以 \(tPrice(price, digits: record.security.decimals)) 为首笔价新建\(record.direction.opposite.label)",
+                                "Start a \(record.direction.opposite.label.lowercased()) record from \(tPrice(price, digits: record.security.decimals))"
+                            ))
+                            .accessibilityIdentifier("intraday-t-flip")
+                    }
+                    Spacer(minLength: 4)
                     Button(tCopy("修改", "Edit"), action: onEdit)
-                    Button(tCopy("解除锁定", "Unlock")) { setLock(nil) }
+                        .buttonStyle(.borderless)
+                    if record.lockedPrice != nil {
+                        Button(tCopy("解锁", "Unlock")) { setLock(nil) }
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(.secondary)
+                    }
                 } else {
                     TextField(priceLabel, text: Binding(
                         get: { board.draftExitPrices[record.id] ?? "" },
@@ -678,6 +711,11 @@ private struct IntradayTExitControls: View {
         catch { self.error = error.localizedDescription }
     }
 
+    private func flip() {
+        do { try board.flipDirection(from: record.id); error = nil }
+        catch { self.error = error.localizedDescription }
+    }
+
     private func recordFill(_ text: String) {
         let price = tDecimal(text)
         guard text.isEmpty || price.flatMap({ record.security.ticks(at: $0) }) != nil else {
@@ -685,7 +723,7 @@ private struct IntradayTExitControls: View {
             return
         }
         let side: TradeSide = record.direction == .reverse ? .buy : .sell
-        route = .trade(record.symbol, side, .intradayT(record.id, .second, price: price, quantity: quantity))
+        route = .trade(record.symbol, side, .intradayT(record.id, .second, price: price, quantity: snapshot.openQuantity))
     }
 }
 

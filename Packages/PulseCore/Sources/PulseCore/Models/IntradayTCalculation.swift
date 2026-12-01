@@ -14,12 +14,21 @@ public enum IntradayTSecurity: String, Codable, CaseIterable, Sendable {
         return value == Decimal(integer) ? integer : nil
     }
 
+    public func roundedPrice(_ price: Decimal) -> Decimal? {
+        guard IntradayTCalculation.isPrice(price) else { return nil }
+        var value = price
+        var rounded = Decimal.zero
+        NSDecimalRound(&rounded, &value, decimals, .plain)
+        return ticks(at: rounded) != nil ? rounded : nil
+    }
+
     fileprivate func price(atTicks ticks: Int64) -> Decimal { Decimal(ticks) / scale }
 }
 
 public enum IntradayTDirection: String, Codable, CaseIterable, Sendable {
     case forward, reverse
 
+    public var opposite: Self { self == .forward ? .reverse : .forward }
     public var firstSide: PositionTransaction.Kind { self == .forward ? .buy : .sell }
     public var secondSide: PositionTransaction.Kind { self == .forward ? .sell : .buy }
 }
