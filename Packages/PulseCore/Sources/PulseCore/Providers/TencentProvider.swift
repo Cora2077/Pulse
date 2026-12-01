@@ -10,6 +10,7 @@ import Foundation
 /// precious metals) answers on the same endpoint in a different, comma-separated
 /// format — see `InternationalFuturesQuote`.
 public struct TencentProvider: QuoteProvider {
+    public static let providerID = "tencent"
     let http: HTTPClient
 
     public init(http: HTTPClient = HTTPClient()) {
@@ -18,7 +19,7 @@ public struct TencentProvider: QuoteProvider {
 
     public var descriptor: ProviderDescriptor {
         ProviderDescriptor(
-            id: "tencent",
+            id: Self.providerID,
             name: PulseLocalization.localizedString("provider.tencent"),
             markets: [.us, .hk, .sh, .sz, .metal],
             capabilities: [.quotes, .search, .candles, .referenceData],
@@ -28,7 +29,7 @@ public struct TencentProvider: QuoteProvider {
             candlePeriods: Set(CandlePeriod.allCases),
             delay: [.us: 0, .hk: 900, .sh: 0, .sz: 0, .metal: 0],
             rateLimit: RateLimitPolicy(minInterval: 2, batchSize: 60),
-            suggestedPollInterval: 15
+            suggestedPollInterval: 3
         )
     }
 

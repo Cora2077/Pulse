@@ -353,6 +353,17 @@ struct CompositeRefreshTests {
 @Suite("Refresh engine cadence and isolation", .serialized)
 @MainActor
 struct FastRefreshTests {
+    @Test("Tencent defaults to three seconds and respects a saved interval")
+    func tencentCadence() throws {
+        let harness = try EngineHarness.make()
+        defer { harness.cleanUp() }
+        let id = TencentProvider.providerID
+        let engine = harness.engine(providers: [TencentProvider()], overrides: [id: 15])
+        #expect(engine.pollInterval(for: id) == 15)
+        engine.setPollOverride(nil, for: id)
+        #expect(engine.pollInterval(for: id) == 3)
+    }
+
     @Test("Cadence: override → suggestion → 15s default, always at least one second")
     func cadenceResolution() throws {
         let harness = try EngineHarness.make()

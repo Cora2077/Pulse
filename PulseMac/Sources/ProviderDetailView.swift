@@ -127,7 +127,11 @@ struct ProviderFactsCard: View {
     }
 
     private var pollIntervals: [Int] {
-        descriptor.id == FuyaoProvider.providerID ? [1, 2, 5, 15, 30, 60] : [5, 15, 30, 60]
+        switch descriptor.id {
+        case FuyaoProvider.providerID: [1, 2, 5, 15, 30, 60]
+        case TencentProvider.providerID: [3, 5, 15, 30, 60]
+        default: [5, 15, 30, 60]
+        }
     }
 
     @ViewBuilder
