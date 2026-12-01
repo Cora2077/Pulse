@@ -209,9 +209,9 @@ struct TradeEntryView: View {
         )
     }
 
-    /// Where the page dismisses to: the trade log for edits, the hub for records.
+    /// Where the page dismisses to after saving or cancelling the draft.
     private var dismissRoute: PopoverRoute {
-        if editing != nil { return .transactions(symbol, returnRoute) }
+        if editing != nil { return returnRoute.tradeEditBackRoute(for: symbol) }
         if case .intradayT = returnRoute { return .list }
         return .position(symbol, returnRoute)
     }
@@ -827,6 +827,7 @@ struct TradeEntryView: View {
                 return
             }
             didSave = true
+            focusEditedIntradayTFill()
             route = dismissRoute
             return
         }
@@ -900,6 +901,11 @@ struct TradeEntryView: View {
         appState.intradayT.linkRecorded(fill, to: id, leg: leg, account: account)
     }
 
+    private func focusEditedIntradayTFill() {
+        guard case .intradayT(let id, .some, _, _) = returnRoute else { return }
+        appState.intradayT.focusAfterFillEdit(id, account: originalAccount)
+    }
+
     /// A store error is never swallowed into a generic sentence: a refusal the
     /// user can act on is the whole reason this path is throwing.
     private static func describe(_ error: Error) -> String {
@@ -945,7 +951,8 @@ struct TradeEntryView: View {
         // looking empty and bouncing the user to a hub that shows nothing.
         let remaining = appState.watchlist.draftItem(for: symbol, account: originalAccount)?
             .transactions ?? []
-        route = remaining.isEmpty ? .position(symbol, returnRoute) : dismissRoute
+        focusEditedIntradayTFill()
+        route = remaining.isEmpty && dismissRoute != .list ? .position(symbol, returnRoute) : dismissRoute
     }
 
     private func parseDecimal(_ text: String) -> Double? {

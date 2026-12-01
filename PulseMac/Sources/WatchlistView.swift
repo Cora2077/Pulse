@@ -147,6 +147,7 @@ struct WatchlistView: View {
         }
         .onChange(of: appState.watchlist.activeBrokerageAccountID) { _, _ in
             appState.intradayT.expandedID = nil
+            appState.intradayT.editingID = nil
             appState.intradayT.cancelAdding()
         }
         // Only the host currently carrying the tour may pause it: the panel

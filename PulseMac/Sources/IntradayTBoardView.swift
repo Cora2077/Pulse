@@ -82,6 +82,9 @@ struct IntradayTBoardView: View {
                     .onChange(of: board.expandedID, initial: true) { _, id in
                         if let id { reader.scrollTo(id) }
                     }
+                    .onChange(of: board.editingID, initial: true) { _, id in
+                        if let id { reader.scrollTo(id) }
+                    }
                     .onChange(of: visible.map(\.id)) { previous, ids in
                         let newIDs = Set(ids)
                         if newIDs != Set(previous) {
@@ -128,11 +131,20 @@ struct IntradayTBoardView: View {
                 ForEach(Array(visible.enumerated()), id: \.element.id) { index, row in
                     VStack(alignment: .leading, spacing: 0) {
                         line(row, index: index, ids: ids)
-                        if row.record.lockedPrice != nil || (!row.isCompleted && !row.snapshot.needsReview) {
-                            IntradayTExitControls(record: row.record, quantity: row.snapshot.openQuantity, route: $route)
+                        if board.editingID == row.id {
+                            IntradayTEditForm(record: row.record, route: $route)
+                                .padding(.horizontal, 5).padding(.bottom, 9)
+                        } else if row.record.lockedPrice != nil || (!row.isCompleted && !row.snapshot.needsReview) {
+                            IntradayTExitControls(record: row.record, quantity: row.snapshot.openQuantity, route: $route) {
+                                beginEditing(row.id)
+                            }
                                 .padding(.leading, 29)
                                 .padding(.trailing, 7)
                                 .padding(.bottom, 10)
+                        } else {
+                            Button(tCopy("修改", "Edit")) { beginEditing(row.id) }
+                                .font(.caption2).buttonStyle(.link)
+                                .padding(.leading, 29).padding(.bottom, 10)
                         }
                         if board.expandedID == row.id {
                             IntradayTRowEditor(record: row.record, snapshot: row.snapshot, route: $route)
@@ -166,7 +178,7 @@ struct IntradayTBoardView: View {
         var record: IntradayTRecord
         var snapshot: IntradayTSnapshot
         var id: UUID { record.id }
-        var isCompleted: Bool { !snapshot.needsReview && (snapshot.openQuantity == 0 || record.lockedPrice != nil) }
+        var isCompleted: Bool { snapshot.isCompleted(record) }
         var isPaired: Bool { isCompleted && record.lockedPrice == nil }
         var gross: Decimal? { isPaired ? snapshot.realizedGross : snapshot.estimatedGross }
         var net: Decimal? { isPaired ? snapshot.realizedNet : snapshot.estimatedNet }
@@ -211,8 +223,15 @@ struct IntradayTBoardView: View {
     private func beginAdding() {
         guard !board.isAdding else { return }
         board.expandedID = nil
+        board.editingID = nil
         board.draftDate = .now
         board.isAdding = true
+    }
+
+    private func beginEditing(_ id: UUID) {
+        board.cancelAdding()
+        board.expandedID = nil
+        board.editingID = id
     }
 
     private func totals(for scope: [Row], all: [Row], pickedCount: Int) -> some View {
@@ -272,7 +291,10 @@ struct IntradayTBoardView: View {
 
     private func stage(_ label: String, completed: Bool) -> some View {
         let selected = board.showsCompleted == completed
-        return Button { board.showsCompleted = completed } label: {
+        return Button {
+            if !selected { board.editingID = nil }
+            board.showsCompleted = completed
+        } label: {
             Text(label).font(.caption).padding(.horizontal, 6).padding(.vertical, 4)
                 .foregroundStyle(selected ? Color.accentColor : .secondary)
                 .background(selected ? Color.accentColor.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 5))
@@ -304,6 +326,7 @@ struct IntradayTBoardView: View {
                 if ids.count > 1 { orderHandle(index: index, ids: ids) }
             }
             Button {
+                board.editingID = nil
                 board.expandedID = expanded ? nil : row.id
             } label: {
                 VStack(alignment: .leading, spacing: 4) {
@@ -367,7 +390,9 @@ struct IntradayTBoardView: View {
         .padding(.bottom, 8)
         .padding(.horizontal, 4)
         .contextMenu {
+            Button(tCopy("修改记录", "Edit record")) { beginEditing(row.id) }
             if ids.count > 1 {
+                Divider()
                 Button(tCopy("上移", "Move up")) { move(at: index, to: index - 1, ids: ids) }.disabled(index == 0)
                 Button(tCopy("下移", "Move down")) { move(at: index, to: index + 1, ids: ids) }.disabled(index == ids.count - 1)
                 Divider()
@@ -584,6 +609,7 @@ private struct IntradayTExitControls: View {
     let record: IntradayTRecord
     let quantity: Int
     @Binding var route: PopoverRoute
+    let onEdit: () -> Void
     @State private var error: String?
 
     private var board: IntradayTBoardStore { appState.intradayT }
@@ -598,6 +624,7 @@ private struct IntradayTExitControls: View {
                 if let price = record.lockedPrice {
                     Text(priceLabel + " " + tPrice(price, digits: record.security.decimals))
                         .monospacedDigit().foregroundStyle(.secondary)
+                    Button(tCopy("修改", "Edit"), action: onEdit)
                     Button(tCopy("解除锁定", "Unlock")) { setLock(nil) }
                 } else {
                     TextField(priceLabel, text: Binding(
@@ -617,8 +644,10 @@ private struct IntradayTExitControls: View {
                         .help(tCopy("按成交价锁定测算", "Lock the estimate at the fill price"))
                         .accessibilityIdentifier("intraday-t-lock")
                         .disabled(text.isEmpty)
+                    Spacer(minLength: 4)
+                    Button(tCopy("修改", "Edit"), action: onEdit)
+                        .buttonStyle(.borderless)
                     if board.position(for: record) != nil {
-                        Spacer(minLength: 8)
                         Button(tCopy("记成交", "Record fill")) { recordFill(text) }
                             .buttonStyle(.borderless)
                             .foregroundStyle(.secondary)
@@ -651,6 +680,119 @@ private struct IntradayTExitControls: View {
         }
         let side: TradeSide = record.direction == .reverse ? .buy : .sell
         route = .trade(record.symbol, side, .intradayT(record.id, .second, price: price, quantity: quantity))
+    }
+}
+
+private struct IntradayTEditForm: View {
+    @Environment(AppState.self) private var appState
+    @Binding var route: PopoverRoute
+    @State private var original: IntradayTRecord
+    @State private var draft: IntradayTRecord
+    @State private var firstPrice: String
+    @State private var quantity: String
+    @State private var exitPrice: String
+    @State private var error: String?
+
+    init(record: IntradayTRecord, route: Binding<PopoverRoute>) {
+        _route = route
+        _original = State(initialValue: record)
+        _draft = State(initialValue: record)
+        _firstPrice = State(initialValue: NSDecimalNumber(decimal: record.firstPrice).stringValue)
+        _quantity = State(initialValue: String(record.quantity))
+        _exitPrice = State(initialValue: record.lockedPrice.map { NSDecimalNumber(decimal: $0).stringValue } ?? "")
+    }
+
+    private var board: IntradayTBoardStore { appState.intradayT }
+
+    var body: some View {
+        let canSave = !original.hasLinkedFills || original.lockedPrice != nil
+        VStack(alignment: .leading, spacing: 8) {
+            Text(tCopy("修改做 T 记录", "Edit T record")).fontWeight(.semibold)
+            if original.hasLinkedFills {
+                linkedFills
+            } else {
+                Picker(tCopy("方向", "Direction"), selection: $draft.direction) {
+                    Text(IntradayTDirection.forward.label).tag(IntradayTDirection.forward)
+                    Text(IntradayTDirection.reverse.label).tag(IntradayTDirection.reverse)
+                }.pickerStyle(.segmented).labelsHidden()
+                HStack(alignment: .top, spacing: 8) {
+                    field(tCopy("首笔价格", "First price"), text: $firstPrice)
+                    field(tCopy("股数 / 份数", "Units"), text: $quantity)
+                }
+                DatePicker(tCopy("首笔日期", "First date"), selection: $draft.date,
+                           in: ...max(.now, original.date), displayedComponents: .date)
+            }
+            if original.lockedPrice != nil {
+                field(draft.direction == .reverse ? tCopy("回补价", "Buy-back price") : tCopy("卖出价", "Sell price"),
+                      text: $exitPrice)
+            }
+            if let error { Text(error).foregroundStyle(.red) }
+            HStack {
+                Spacer()
+                Button(canSave ? tCopy("取消", "Cancel") : tCopy("完成", "Done")) { board.editingID = nil }
+                if canSave {
+                    Button(tCopy("保存修改", "Save changes"), action: save).buttonStyle(.borderedProminent)
+                }
+            }
+        }
+        .font(.caption)
+        .padding(9)
+        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 7))
+    }
+
+    private var linkedFills: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(tCopy("成交修改会同步到账本。", "Fill edits update the ledger.")).foregroundStyle(.secondary)
+            ForEach([IntradayTLeg.first, .second], id: \.self) { leg in
+                let ids = leg == .first ? [original.firstFillID].compactMap { $0 } : original.secondFills.map(\.fillID)
+                let fills = board.fills(for: original, leg: leg).filter { ids.contains($0.id) }
+                ForEach(fills) { fill in
+                    HStack {
+                        Text(tPrice(IntradayTCalculation.decimal(fill.price), digits: original.security.decimals)
+                             + " × " + PriceFormatter.quantity(fill.quantity)).monospacedDigit()
+                        Text(fill.date.formatted(date: .numeric, time: .omitted)).foregroundStyle(.secondary)
+                        Spacer(minLength: 4)
+                        Button(fill.kind == .buy ? tCopy("改买入", "Edit buy") : tCopy("改卖出", "Edit sell")) {
+                            route = .editTrade(original.symbol, fill.id, .intradayT(original.id, leg))
+                        }
+                    }
+                }
+                if fills.count < ids.count {
+                    Text(tCopy("有成交已变更，请在「关联成交」核对。", "A fill has changed. Review linked fills."))
+                        .foregroundStyle(.orange)
+                }
+            }
+        }
+    }
+
+    private func field(_ label: String, text: Binding<String>) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label).foregroundStyle(.secondary)
+            TextField(label, text: text).textFieldStyle(.roundedBorder).monospacedDigit().accessibilityLabel(label)
+        }
+    }
+
+    private func save() {
+        var updated = draft
+        if !original.hasLinkedFills {
+            guard let price = tDecimal(firstPrice), let count = Int(quantity.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                error = tCopy("请输入有效的首笔价格和数量。", "Enter a valid first price and quantity.")
+                return
+            }
+            updated.firstPrice = price
+            updated.quantity = count
+        }
+        if original.lockedPrice != nil {
+            guard let price = tDecimal(exitPrice) else {
+                error = tCopy("请输入有效的锁定价格。", "Enter a valid locked price.")
+                return
+            }
+            updated.lockedPrice = price
+        }
+        do {
+            try board.edit(updated, expected: original)
+            board.editingID = nil
+        } catch { self.error = error.localizedDescription }
     }
 }
 

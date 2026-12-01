@@ -14,7 +14,7 @@ enum PopoverRoute: Hashable {
     case position(SymbolID, PositionReturnRoute)
     /// Single-trade entry form; the side is fixed by the entry point.
     case trade(SymbolID, TradeSide, PositionReturnRoute)
-    /// Edit form for one recorded transaction, reached from the trade log.
+    /// Edit form for one recorded transaction, reached from the trade log or T board.
     case editTrade(SymbolID, UUID, PositionReturnRoute)
     /// Full transaction log.
     case transactions(SymbolID, PositionReturnRoute)
@@ -76,6 +76,11 @@ enum PositionReturnRoute: Hashable {
         case .planList:
             .planList
         }
+    }
+
+    func tradeEditBackRoute(for symbol: SymbolID) -> PopoverRoute {
+        if case .intradayT(_, .some, _, _) = self { return .list }
+        return .transactions(symbol, self)
     }
 }
 
@@ -145,12 +150,11 @@ struct PopoverRootView: View {
                 ? route
                 : returnRoute.popoverRoute
         case .editTrade(let symbol, let id, let returnRoute):
-            // A transaction deleted out from under the edit page (or a symbol
-            // leaving the watchlist) falls back to the log it came from.
+            // A transaction deleted out from under the edit page falls back to its source.
             guard let item = appState.watchlist.item(for: symbol) else { return .list }
             return item.transactions.contains(where: { $0.id == id })
                 ? route
-                : .transactions(symbol, returnRoute)
+                : returnRoute.tradeEditBackRoute(for: symbol)
         default:
             return route
         }
@@ -596,8 +600,7 @@ struct PopoverRootView: View {
         case .plan(_, _, let returnRoute):
             returnRoute.popoverRoute
         case .editTrade(let symbol, _, let returnRoute):
-            // Editing is launched from the trade log, so Escape goes back to it.
-            .transactions(symbol, returnRoute)
+            returnRoute.tradeEditBackRoute(for: symbol)
         case .profile(let symbol):
             .detail(symbol)
         case .settings, .planList:

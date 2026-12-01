@@ -49,10 +49,34 @@ enum IntradayTBoardSelfTest {
         try expect(board.showsCompleted && board.scrollTargetID == recordID && board.expandedID == nil,
                    "quick lock reveals the completed row without expanding it")
         try expect(estimate.estimatedNet == 50 && estimate.realizedNet == nil, "manual exit freezes the estimate only")
+        var correctedLock = locked
+        correctedLock.lockedPrice = 10.1
+        try board.edit(correctedLock, expected: locked)
+        let editedLock = try require(board.records(for: account).first, "edited lock")
+        try expect(editedLock == correctedLock && board.showsCompleted
+                   && board.snapshot(for: editedLock, quote: nil, now: now).estimatedNet == 30,
+                   "editing the exit preserves the lock and recalculates the result")
+        do {
+            try board.edit(locked, expected: locked)
+            throw Check.failed("stale edit overwrote changed record")
+        } catch IntradayTBoardStore.Failure.missingRecord { }
+        try board.edit(locked, expected: editedLock)
         try expect(watchlist.item(for: stock)?.transactions == ledgerBeforeLock, "quick lock does not touch the ledger")
         try board.setEstimateLock(for: recordID, price: nil)
         try expect(!board.showsCompleted && board.draftExitPrices[recordID] == "10.05", "unlock returns to the open row with its last price")
-        board.draftExitPrices.removeValue(forKey: recordID)
+        var correctedFirst = record
+        correctedFirst.direction = .forward
+        correctedFirst.firstPrice = 10
+        correctedFirst.quantity = 300
+        correctedFirst.date = now.addingTimeInterval(-86400)
+        try board.edit(correctedFirst, expected: record)
+        let editedFirst = try require(board.records(for: account).first, "edited first leg")
+        quote.timestamp = now
+        try expect(editedFirst == correctedFirst && board.draftExitPrices[recordID] == nil
+                   && board.snapshot(for: editedFirst, quote: quote, now: now).estimatedNet == 20
+                   && watchlist.item(for: stock)?.transactions == ledgerBeforeLock,
+                   "first-leg edit preserves identity and targets, recalculates, and leaves the ledger intact")
+        try board.edit(record, expected: editedFirst)
 
         let first = PositionTransaction(kind: .sell, price: 10.2, quantity: 400, date: now, fee: 5)
         let partial = PositionTransaction(kind: .buy, price: 10.1, quantity: 200, date: now, fee: 3)
@@ -75,6 +99,23 @@ enum IntradayTBoardSelfTest {
         record = try require(board.records(for: account).first, "completed record")
         result = board.snapshot(for: record, quote: nil, now: now)
         try expect(result.pairedQuantity == 400 && result.openQuantity == 0 && result.realizedNet == 40, "two actual outgoing fills")
+        var invalidEdit = record
+        invalidEdit.quantity = 100
+        do {
+            try board.edit(invalidEdit, expected: record)
+            throw Check.failed("board edit changed a linked quantity")
+        } catch IntradayTBoardStore.Failure.conflictingFill { }
+        var correctedFill = final
+        correctedFill.price = 10
+        _ = try watchlist.updateTransaction(stock, correctedFill).get()
+        board.focusAfterFillEdit(recordID, account: account)
+        try expect(board.showsCompleted && board.editingID == recordID
+                   && board.snapshot(for: record, quote: nil, now: now).realizedNet == 50,
+                   "ledger correction returns to the completed record and recalculates the paired result")
+        try expect(PositionReturnRoute.intradayT(recordID, .second).tradeEditBackRoute(for: stock) == .list
+                   && PositionReturnRoute.intradayT(recordID, nil).tradeEditBackRoute(for: stock)
+                       == .transactions(stock, .intradayT(recordID, nil)),
+                   "direct linked fill edits return to the board and log edits return to the log")
         var unverified = final
         unverified.fee = nil
         _ = try watchlist.updateTransaction(stock, unverified).get()
@@ -82,6 +123,8 @@ enum IntradayTBoardSelfTest {
         try expect(result.pendingFeeFillsToday == 1 && result.realizedTodayNet == Decimal(string: "14.50"), "fees pending are excluded and counted")
         _ = try watchlist.deleteTransaction(stock, id: final.id).get()
         try expect(board.snapshot(for: record, quote: nil, now: now).needsReview, "deleted fill invalidates pairing")
+        board.focusAfterFillEdit(recordID, account: account)
+        try expect(!board.showsCompleted && board.editingID == recordID, "changed pairing opens its review row")
         try board.unlink(final.id, from: record, leg: .second)
 
         try board.add(account: account, symbol: etf, direction: .forward,
@@ -110,6 +153,7 @@ enum IntradayTBoardSelfTest {
         board.isVisible = true
         board.showsCompleted = false
         board.expandedID = nil
+        board.editingID = nil
         board.pickedIDs = [recordID]
         quote.timestamp = .now
         state.market.apply(quotes: [quote, Quote(symbol: etf, price: 1.030, previousClose: 1.032, timestamp: .now)])
@@ -118,6 +162,11 @@ enum IntradayTBoardSelfTest {
             try render(state: state, scheme: .dark, name: "t-board-dark.png")
             try board.setEstimateLock(for: recordID, price: exitPrice)
             try render(state: state, scheme: .light, name: "t-board-locked.png")
+            board.editingID = recordID
+            try render(state: state, scheme: .light, name: "t-board-edit-linked.png")
+            try board.setEstimateLock(for: searchRow.id, price: 1.05)
+            board.editingID = searchRow.id
+            try render(state: state, scheme: .light, name: "t-board-edit.png")
         }
     }
 

@@ -22,6 +22,8 @@ struct IntradayTRecord: Codable, Equatable, Identifiable {
     var lockedPrice: Decimal?
     var firstFillID: UUID?
     var secondFills: [IntradayTAllocation] = []
+
+    var hasLinkedFills: Bool { firstFillID != nil || !secondFills.isEmpty }
 }
 
 enum IntradayTLeg: Hashable { case first, second }
@@ -49,6 +51,10 @@ struct IntradayTSnapshot {
     var amountToTarget: Decimal?
     var needsReview = false
     var feesPending = false
+
+    func isCompleted(_ record: IntradayTRecord) -> Bool {
+        !needsReview && (openQuantity == 0 || record.lockedPrice != nil)
+    }
 }
 
 @MainActor
@@ -85,6 +91,7 @@ final class IntradayTBoardStore {
     let archiveIsUnreadable: Bool
     var isVisible = false
     var expandedID: UUID?
+    var editingID: UUID?
     var scrollTargetID: UUID?
     var addSymbol: SymbolID?
     var isAdding = false
@@ -210,6 +217,7 @@ final class IntradayTBoardStore {
     func open(_ symbol: SymbolID, account: BrokerageAccountID) {
         isVisible = true
         showsCompleted = false
+        editingID = nil
         if let record = records(for: account).first(where: {
             $0.symbol == symbol && $0.lockedPrice == nil && $0.secondFills.reduce(0, { $0 + $1.quantity }) < $0.quantity
         }) {
@@ -233,6 +241,41 @@ final class IntradayTBoardStore {
         next.records[index].targetPrice = record.targetPrice
         next.records[index].targetNet = record.targetNet
         try save(next)
+    }
+
+    func edit(_ draft: IntradayTRecord, expected: IntradayTRecord) throws {
+        guard let index = archive.records.firstIndex(where: { $0.id == expected.id }),
+              archive.records[index] == expected else { throw Failure.missingRecord }
+        guard (draft.lockedPrice == nil) == (expected.lockedPrice == nil),
+              draft.lockedPrice.map({ expected.security.ticks(at: $0) != nil }) ?? true
+        else { throw Failure.invalidInput }
+
+        var record = expected
+        if record.hasLinkedFills {
+            guard draft.direction == expected.direction, draft.firstPrice == expected.firstPrice,
+                  draft.quantity == expected.quantity, draft.date == expected.date
+            else { throw Failure.conflictingFill }
+        } else {
+            guard record.security.ticks(at: draft.firstPrice) != nil,
+                  IntradayTCalculation.isQuantity(draft.quantity), draft.date.timeIntervalSince1970.isFinite
+            else { throw Failure.invalidInput }
+            record.direction = draft.direction
+            record.firstPrice = draft.firstPrice
+            record.quantity = draft.quantity
+            record.date = draft.date
+        }
+        record.lockedPrice = draft.lockedPrice
+        guard record != expected else { return }
+        var next = archive
+        next.records[index] = record
+        try save(next)
+        if record.direction != expected.direction { draftExitPrices.removeValue(forKey: record.id) }
+    }
+
+    func focusAfterFillEdit(_ id: UUID, account: BrokerageAccountID) {
+        guard let record = records(for: account).first(where: { $0.id == id }) else { return }
+        showsCompleted = snapshot(for: record, quote: nil, now: .now).isCompleted(record)
+        editingID = id
     }
 
     func setEstimateLock(for id: UUID, price: Decimal?) throws {
@@ -266,6 +309,7 @@ final class IntradayTBoardStore {
         pickedIDs.remove(id)
         draftExitPrices.removeValue(forKey: id)
         if expandedID == id { expandedID = nil }
+        if editingID == id { editingID = nil }
     }
 
     func fees(for account: BrokerageAccountID, kind: IntradayTSecurity) -> IntradayTFees? {
@@ -416,7 +460,7 @@ final class IntradayTBoardStore {
             result.firstPrice = price
             result.firstDate = first.date
         }
-        if record.firstFillID != nil || !record.secondFills.isEmpty {
+        if record.hasLinkedFills {
             guard let first, used(first.id, matching: record) <= (Self.quantity(first) ?? 0) else {
                 result.needsReview = true
                 return result
