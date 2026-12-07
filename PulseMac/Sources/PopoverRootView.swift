@@ -9,7 +9,7 @@ enum PopoverRoute: Hashable {
     /// Unlike the position flow it carries no return route: it is pushed
     /// straight off the list, so back is always the list.
     case planList
-    case detail(SymbolID)
+    case detail(SymbolID, usScope: USIntradayScope? = nil)
     /// Position hub: summary, trade actions, and recent transactions.
     case position(SymbolID, PositionReturnRoute)
     /// Single-trade entry form; the side is fixed by the entry point.
@@ -185,8 +185,8 @@ struct PopoverRootView: View {
                 PlanListView(route: $route)
                     .frame(height: height(for: displayRoute))
                     .transition(pushTransition)
-            case .detail(let symbol):
-                DetailView(symbol: symbol, route: $route)
+            case .detail(let symbol, let usScope):
+                DetailView(symbol: symbol, route: $route, initialUSScope: usScope)
                     .frame(height: height(for: displayRoute))
                     .transition(pushTransition)
             case .position(let symbol, let returnRoute):
@@ -580,7 +580,8 @@ struct PopoverRootView: View {
     /// The pinned window lifts the watchlist's brand-and-actions row into its title bar,
     /// so the list page there is exactly that row shorter.
     private var listChromeHeight: CGFloat {
-        host == .pinnedWindow ? Self.listChromeHeight - Self.headerRowHeight : Self.listChromeHeight
+        let base = host == .pinnedWindow ? Self.listChromeHeight - Self.headerRowHeight : Self.listChromeHeight
+        return base + (appState.showsUSWatchlistSessionControls ? WatchlistView.usSessionBarHeight : 0)
     }
 
     private func previousRoute(for route: PopoverRoute) -> PopoverRoute? {
@@ -656,7 +657,7 @@ struct PopoverRootView: View {
             let content = listChromeHeight + CGFloat(appState.sharedWatchlist.items.count) * Self.listRowHeight
             let minimum = appState.sharedWatchlist.items.isEmpty ? Self.minHeight : Self.minListHeight
             return min(max(content, minimum), Self.maxHeight)
-        case .detail(let symbol):
+        case .detail(let symbol, _):
             return detailHeight(for: symbol)
         case .profile:
             return 440

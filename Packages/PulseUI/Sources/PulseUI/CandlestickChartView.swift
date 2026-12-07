@@ -20,6 +20,8 @@ public struct CandlestickChartView: View {
     let period: CandlePeriod
     let market: Market?
     let highlightsExtendedHours: Bool
+    /// Explicit US session scope for minute K; nil keeps the legacy extended-hours preference.
+    let usScope: USIntradayScope?
     let transactions: [PositionTransaction]
     let currencyCode: String?
     let annotations: ChartAnnotationConfiguration?
@@ -37,6 +39,7 @@ public struct CandlestickChartView: View {
         period: CandlePeriod = .day,
         market: Market? = nil,
         highlightsExtendedHours: Bool = false,
+        usScope: USIntradayScope? = nil,
         transactions: [PositionTransaction] = [],
         currencyCode: String? = nil,
         viewport: CandleChartViewport? = nil,
@@ -48,6 +51,7 @@ public struct CandlestickChartView: View {
         self.period = period
         self.market = market
         self.highlightsExtendedHours = highlightsExtendedHours
+        self.usScope = usScope
         self.transactions = transactions
         self.currencyCode = currencyCode
         self.annotations = annotations
@@ -122,10 +126,14 @@ public struct CandlestickChartView: View {
         // legend is up the readout is nudged below it so the two never overlap.
         let showsIndicatorLegend = !movingAverageSeries.isEmpty || macdSeries != nil
         let readoutTopInset = showsIndicatorLegend ? CandleIndicatorLegend.height : 0
+        // An explicit scope names its own frame, so it decides the shading rather than the
+        // legacy preference flag (which the owning view passes for older callers).
+        let shadesSessions = usScope.map(USSessionBand.shadesMixedSessions) ?? highlightsExtendedHours
 
         Chart {
-            if highlightsExtendedHours, market == .us {
+            if shadesSessions, market == .us {
                 extendedSessionMarks(range: range, slotWidth: barWidth / 0.62, yDomain: yDomain)
+                sessionBoundaryMarks(range: range)
             }
             if maxVolume > 0 {
                 volumeMarks(
@@ -255,6 +263,14 @@ public struct CandlestickChartView: View {
         )
         .onChange(of: candles.count, initial: true) { _, count in viewport.dataCount = count }
         .onChange(of: period) { _, _ in
+            viewport.reset()
+            viewport.cursorInside = false
+            viewport.hoveredIndex = nil
+            annotations?.controller.resetTransientState()
+        }
+        // A scope switch swaps the bars under the window without refetching: the old zoom
+        // and pan window described the previous session, so it snaps back to the latest bar.
+        .onChange(of: usScope) { _, _ in
             viewport.reset()
             viewport.cursorInside = false
             viewport.hoveredIndex = nil
@@ -442,8 +458,11 @@ public struct CandlestickChartView: View {
 
     // MARK: - Marks
 
-    /// Extended-session candles keep their normal gain/loss color. A restrained plot
-    /// tint carries the session distinction without creating a third candle palette.
+    /// Extended-session candles keep their normal gain/loss color. A restrained plot tint
+    /// carries the session distinction without creating a third candle palette: pre blue,
+    /// post purple, and overnight a slightly deeper indigo so the four bands read apart.
+    /// Only bars that exist are shaded, so a halt or a missing fetch stays unpainted rather
+    /// than implying trading across it.
     @ChartContentBuilder
     private func extendedSessionMarks(
         range: Range<Int>,
@@ -451,19 +470,32 @@ public struct CandlestickChartView: View {
         yDomain: ClosedRange<Double>
     ) -> some ChartContent {
         ForEach(range, id: \.self) { index in
-            let kind = IntradayTradingSession.usSessionKind(for: candles[index].time)
-            if kind != .regular {
+            let kind = USSessionBand.kind(for: candles[index].time, scope: usScope)
+            if let shade = USSessionBand.shade(for: kind) {
                 RectangleMark(
                     x: .value("Extended Session", index),
                     yStart: .value("Session Bottom", yDomain.lowerBound),
                     yEnd: .value("Session Top", yDomain.upperBound),
                     width: .fixed(max(slotWidth, 1))
                 )
-                .foregroundStyle(
-                    kind == .pre
-                        ? Color.blue.opacity(0.045)
-                        : Color.purple.opacity(0.04)
-                )
+                .foregroundStyle(shade)
+            }
+        }
+    }
+
+    /// A hairline where one trading session hands over to the next, drawn between two
+    /// consecutive real bars only — a gap in the data is not a session boundary, and a run
+    /// of the same session inside a data hole must not sprout one.
+    @ChartContentBuilder
+    private func sessionBoundaryMarks(range: Range<Int>) -> some ChartContent {
+        ForEach(range, id: \.self) { index in
+            let previous = index - 1
+            if previous >= 0, previous < candles.count,
+               USSessionBand.kind(for: candles[previous].time, scope: usScope)
+                != USSessionBand.kind(for: candles[index].time, scope: usScope) {
+                RuleMark(x: .value("Session Boundary", Double(index) - 0.5))
+                    .foregroundStyle(.separator.opacity(0.55))
+                    .lineStyle(StrokeStyle(lineWidth: 0.5, dash: [2, 2]))
             }
         }
     }
@@ -807,7 +839,9 @@ public final class CandleChartViewport {
         return (end - count + 1)..<(end + 1)
     }
 
-    func reset() {
+    /// Snap the window back to the latest bars. Public because the owner resets it when a
+    /// session-scope switch replaces the bars under the window without refetching.
+    public func reset() {
         visibleCount = Self.defaultVisibleCount
         rightOffset = 0
         panRemainder = 0

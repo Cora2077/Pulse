@@ -99,3 +99,84 @@ struct IntradaySparklineSessionTests {
         #expect(IntradaySharedAxis(markets: [.us, .crypto, .metal], referenceDate: time(10)) == nil)
     }
 }
+
+/// Bounded one-session support for the watchlist sparkline. The scoped frame comes
+/// from `IntradayTrendSnapshot(_:usScope:)`, so these tests check that this view
+/// passes the group's shared reference through instead of re-deriving a row's own
+/// session, and that a quote only extends the session it was printed in.
+struct IntradaySparklineUSScopeTests {
+    private let symbol = SymbolID(market: .us, code: "AAPL")
+
+    private func us(_ day: Int, _ hour: Int, _ minute: Int = 0, month: Int = 11,
+                     year: Int = 2026) -> Date {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = Market.us.timeZone
+        return calendar.date(from: DateComponents(year: year, month: month, day: day,
+                                                  hour: hour, minute: minute))!
+    }
+
+    private func bars(_ times: [Date], base: Double = 100) -> [Candle] {
+        times.enumerated().map {
+            .init(time: $0.element, open: base, high: base + 2, low: base - 1,
+                  close: base + Double($0.offset), volume: 100)
+        }
+    }
+
+    private func quote(_ time: Date, price: Double = 105, state: MarketState?) -> Quote {
+        .init(symbol: symbol, price: price, previousClose: 99, timestamp: time,
+              marketState: state, priceSession: state)
+    }
+
+    private func geometry(_ candles: [Candle], scope: USIntradayScope,
+                          reference: Date, quote: Quote? = nil) -> IntradaySparklineGeometry {
+        .init(candles: candles, market: .us, liveQuote: quote,
+              usScope: scope, sessionReferenceDate: reference)
+    }
+
+    @Test("Every row shares one scoped frame even when a row has no or stale bars")
+    func sharedFrameAcrossRows() {
+        // 10:05 ET on an ordinary Tuesday: the regular frame is that day's session.
+        let reference = us(10, 10, 5)
+        let empty = geometry([], scope: .regular, reference: reference)
+        let stale = geometry(bars([us(3, 11)]), scope: .regular, reference: reference)
+        let filled = geometry(bars([us(10, 9, 31), us(10, 10)]), scope: .regular, reference: reference)
+
+        #expect(empty.session.open == filled.session.open)
+        #expect(empty.session.close == filled.session.close)
+        #expect(stale.session.open == filled.session.open)
+        #expect(stale.candles.isEmpty)
+        #expect(empty.points.isEmpty)
+        #expect(empty.xFraction(for: us(10, 9, 30)) == 0)
+        #expect(filled.points.count == 2)
+    }
+
+    @Test("A quote whose session label disagrees with the scope is dropped")
+    func mismatchedQuoteDropped() {
+        let reference = us(10, 21)
+        let history = bars([us(10, 20, 5)])
+        // Timestamp sits inside the night window, but the print says regular.
+        let mislabeled = geometry(history, scope: .overnight, reference: reference,
+                                  quote: quote(us(10, 20, 30), state: .regular))
+        #expect(mislabeled.quotePoint == nil)
+        // A regular scope refuses an overnight print on the same floor.
+        let regular = geometry([], scope: .regular, reference: us(10, 10),
+                               quote: quote(us(10, 10), state: .overnight))
+        #expect(regular.quotePoint == nil)
+    }
+
+    @Test("Sparse one-session curves keep their gaps instead of inventing points")
+    func sparseGapsPreserved() {
+        let reference = us(10, 10, 30)
+        let geometry = geometry(bars([us(10, 9, 31), us(10, 10, 29)]), scope: .regular,
+                                reference: reference)
+        #expect(geometry.points.count == 2)
+        #expect(geometry.segments.count == 2)
+        #expect(geometry.segments.allSatisfy { $0.kind == .regular })
+    }
+
+    private func time(_ hour: Int, _ minute: Int = 0, market: Market) -> Date {
+        var calendar = Calendar(identifier: .gregorian); calendar.timeZone = market.timeZone
+        return calendar.date(from: DateComponents(year: 2026, month: 10, day: 21,
+                                                  hour: hour, minute: minute))!
+    }
+}

@@ -111,6 +111,7 @@ struct DetailTextSnapshot {
     let period: CandlePeriod
     let candles: [Candle]
     let includesExtendedHours: Bool
+    let usScope: USIntradayScope?
     let exportedAt: Date
 
     init(
@@ -121,7 +122,8 @@ struct DetailTextSnapshot {
         period: CandlePeriod,
         candles: [Candle],
         includesExtendedHours: Bool,
-        exportedAt: Date = .now
+        exportedAt: Date = .now,
+        usScope: USIntradayScope? = nil
     ) {
         self.symbol = symbol
         self.name = name
@@ -130,6 +132,7 @@ struct DetailTextSnapshot {
         self.period = period
         self.candles = candles
         self.includesExtendedHours = includesExtendedHours && period.isIntraday
+        self.usScope = period.isIntraday ? usScope : nil
         self.exportedAt = exportedAt
     }
 
@@ -139,7 +142,9 @@ struct DetailTextSnapshot {
                 candles: candles,
                 period: period,
                 symbol: symbol,
-                includesExtendedHours: includesExtendedHours
+                includesExtendedHours: includesExtendedHours,
+                usScope: usScope,
+                referenceDate: exportedAt
             ),
             "exported_at": MarketTextRenderer.utcTimestamp(exportedAt),
             "exported_by": AppBrand.name,
@@ -315,17 +320,23 @@ private enum MarketTextRenderer {
         candles: [Candle],
         period: CandlePeriod,
         symbol: SymbolID,
-        includesExtendedHours: Bool
+        includesExtendedHours: Bool,
+        usScope: USIntradayScope? = nil,
+        referenceDate: Date = .now
     ) -> [String: Any] {
         let market = symbol.market
         let sorted = candles.sorted { $0.time < $1.time }
-        let input = period == .minute1
-            ? exactCurrentSessionCandles(
-                sorted,
-                market: market,
-                includesExtendedHours: includesExtendedHours
-            )
-            : sorted
+        let input: [Candle]
+        if period == .minute1 {
+            if let usScope {
+                input = IntradayTrendSnapshot(candles: sorted, market: market,
+                    includesExtendedHours: includesExtendedHours, now: referenceDate, usScope: usScope).candles
+            } else {
+                input = exactCurrentSessionCandles(sorted, market: market, includesExtendedHours: includesExtendedHours)
+            }
+        } else {
+            input = sorted
+        }
         let factor = max(Int(ceil(Double(input.count) / Double(maximumChartBars))), 1)
         let output = factor == 1 ? input : stride(from: 0, to: input.count, by: factor).compactMap { start in
             aggregate(Array(input[start..<min(start + factor, input.count)]))
@@ -349,12 +360,13 @@ private enum MarketTextRenderer {
                     volumeNumber(candle.volume, symbol: symbol),
                 ] as [Any]
             },
-            "includes_extended_hours": includesExtendedHours,
+            "includes_extended_hours": usScope.map { $0 != .regular } ?? includesExtendedHours,
             "period": periodCode(period),
             "session_scope": sessionScope(
                 period: period,
                 market: market,
-                includesExtendedHours: includesExtendedHours
+                includesExtendedHours: includesExtendedHours,
+                usScope: usScope
             ),
             "source": NSNull(),
             "visible_from": optionalTimestamp(input.first?.time, market: market),
@@ -472,10 +484,21 @@ private enum MarketTextRenderer {
     private static func sessionScope(
         period: CandlePeriod,
         market: Market,
-        includesExtendedHours: Bool
+        includesExtendedHours: Bool,
+        usScope: USIntradayScope? = nil
     ) -> Any {
         guard period.isIntraday else { return NSNull() }
         if market == .crypto { return "continuous" }
+        if market == .us, let usScope {
+            return switch usScope {
+            case .regular: "regular"
+            case .extended: "pre_market_regular_post_market"
+            case .overnight: "overnight"
+            case .all: "overnight_pre_market_regular_post_market"
+            case .preMarket: "pre_market"
+            case .postMarket: "post_market"
+            }
+        }
         if market == .us && includesExtendedHours { return "pre_market_regular_post_market" }
         return "regular"
     }

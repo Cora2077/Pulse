@@ -548,7 +548,7 @@ struct MainWindowView: View {
             get: { route ?? .settings },
             set: { newRoute in
                 switch newRoute {
-                case .detail(let symbol):
+                case .detail(let symbol, _):
                     selectSymbol(symbol)
                 case .planList:
                     dismissOverlay()

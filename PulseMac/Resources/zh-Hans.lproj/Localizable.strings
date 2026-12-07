@@ -319,6 +319,17 @@
 "status.reorderHint" = "拖动任意行调整顺序";
 
 "watchlist.menu.display" = "列表显示";
+"watchlist.usSession.current" = "当前时段";
+"watchlist.usSession.overnight" = "夜盘中";
+"watchlist.usSession.closed" = "已休市";
+"watchlist.usSession.regularClose" = "常规收盘";
+"watchlist.usSession.missing" = "暂无时段行情";
+"watchlist.usSession.missingOvernight" = "暂无夜盘";
+"chart.usSession.title" = "交易时段";
+"chart.usSession.regular" = "常规盘";
+"chart.usSession.extended" = "含盘前盘后";
+"chart.usSession.overnight" = "夜盘";
+"chart.usSession.all" = "全时段";
 "watchlist.menu.sort" = "列表排序";
 "watchlist.menu.checkForUpdates" = "检查更新…";
 "watchlist.sort.adjust" = "调整顺序";

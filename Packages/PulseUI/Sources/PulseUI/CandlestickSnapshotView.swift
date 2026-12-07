@@ -9,20 +9,28 @@ public struct CandlestickSnapshotView: View {
     let candles: [Candle]
     let palette: ChangePalette
     let highlightsExtendedHours: Bool
+    /// Explicit US session scope; nil keeps the legacy extended-hours snapshot behavior.
+    let usScope: USIntradayScope?
 
     public init(
         candles: [Candle],
         palette: ChangePalette,
-        highlightsExtendedHours: Bool = false
+        highlightsExtendedHours: Bool = false,
+        usScope: USIntradayScope? = nil
     ) {
         self.candles = candles
         self.palette = palette
         self.highlightsExtendedHours = highlightsExtendedHours
+        self.usScope = usScope
     }
 
     /// Fraction of the y-domain the in-pane volume band occupies; mirrors
     /// `ChartBands.volumeAlone` and its 28% price-domain reserve.
     private static let volumeBandFraction = 0.20
+
+    /// Canvas needs a concrete `Color` (`.separator` is a `ShapeStyle`), so the boundary
+    /// hairline carries the same restrained gray the live chart's rule uses.
+    private static let boundaryColor = Color.secondary.opacity(0.45)
 
     public var body: some View {
         Canvas { context, size in
@@ -42,14 +50,29 @@ public struct CandlestickSnapshotView: View {
                 size.height * CGFloat(1 - (price - domainLo) / domainSpan)
             }
 
-            if highlightsExtendedHours {
+            // An explicit scope names a frame, so the card shades what the live chart shades
+            // even when the app's extended-hours preference is off; a nil scope keeps the
+            // caller's own flag untouched.
+            let shadesSessions = usScope.map(USSessionBand.shadesMixedSessions) ?? highlightsExtendedHours
+            if shadesSessions {
                 for (index, candle) in candles.enumerated() {
-                    let kind = IntradayTradingSession.usSessionKind(for: candle.time)
-                    guard kind != .regular else { continue }
+                    let kind = USSessionBand.kind(for: candle.time, scope: usScope)
+                    guard let shade = USSessionBand.shade(for: kind) else { continue }
                     context.fill(
                         Path(CGRect(x: slot * CGFloat(index), y: 0, width: slot, height: size.height)),
-                        with: .color(kind == .pre ? Color.blue.opacity(0.045) : Color.purple.opacity(0.04))
+                        with: .color(shade)
                     )
+                    // A hairline only where two real, adjacent bars hand a session over; a
+                    // data hole never becomes a boundary, so a halt stays undrawn.
+                    if index > 0,
+                       USSessionBand.kind(for: candles[index - 1].time, scope: usScope) != kind {
+                        let x = slot * CGFloat(index)
+                        var rule = Path()
+                        rule.move(to: CGPoint(x: x, y: 0))
+                        rule.addLine(to: CGPoint(x: x, y: size.height))
+                        context.stroke(rule, with: .color(Self.boundaryColor),
+                                       style: StrokeStyle(lineWidth: 0.5, dash: [2, 2]))
+                    }
                 }
             }
 

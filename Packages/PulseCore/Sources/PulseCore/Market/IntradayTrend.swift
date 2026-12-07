@@ -3,6 +3,243 @@ import Foundation
 /// Session bucket for a point on the intraday axis.
 public enum IntradaySessionKind: Sendable, Hashable {
     case pre, regular, post
+    /// 20:00 → 04:00 ET, the leg that belongs to the *next* trading day.
+    case overnight
+}
+
+/// One of the US intraday windows a chart can be scoped to.
+///
+/// `regular` and `extended` reproduce the legacy presentations (the regular
+/// session alone, and the 04:00–20:00 wings). `preMarket`, `postMarket`,
+/// `overnight` and `all` render one explicit window on its own full-width
+/// clock, with strict session filtering, so an overnight or all-sessions chart
+/// can cross midnight without compressing the night into a wing.
+public enum USIntradayScope: String, CaseIterable, Sendable, Hashable {
+    case regular, extended, overnight, all, preMarket, postMarket
+
+    /// The scope a live session state opens as. Only the four tradable US
+    /// states name a single-session scope; a closed market has none.
+    public init?(state: SessionState) {
+        switch state {
+        case .preMarket: self = .preMarket
+        case .regular: self = .regular
+        case .postMarket: self = .postMarket
+        case .overnight: self = .overnight
+        case .closed, .lunchBreak: return nil
+        }
+    }
+}
+
+// MARK: - US scope resolution
+
+/// One US chart scope resolved to the trading day that owns it.
+///
+/// Which night a bar belongs to follows `TradingCalendar`'s provider-compatible
+/// 20:00–04:00 definition — Sunday evening opens Monday, a holiday evening opens
+/// the next ordinary session — not a Nasdaq venue calendar, so the chart and the
+/// quote header cannot disagree about the session on screen.
+struct USSessionWindow: Sendable, Hashable {
+    let scope: USIntradayScope
+    /// The trading day this window belongs to. A night leg belongs to the day it
+    /// runs into, so Sunday 20:00 is Monday's.
+    let tradingDay: CalendarDay
+    /// 20:00 ET on the calendar day before `tradingDay`.
+    let nightStart: Date
+    /// 04:00, 09:30 and the two closes of `tradingDay` itself.
+    let preOpen: Date
+    let regularOpen: Date
+    let regularClose: Date
+    let extendedClose: Date
+    let endsAtNextNightOpen: Bool
+
+    /// Left edge of the full-width axis: the night start for scopes that include
+    /// the night, otherwise the phase that opens the window.
+    var start: Date {
+        switch scope {
+        case .overnight, .all: nightStart
+        case .preMarket: preOpen
+        case .postMarket: regularClose
+        case .extended: preOpen
+        case .regular: regularOpen
+        }
+    }
+
+    /// Right edge of the full-width axis: the next phase's first instant, or the
+    /// day's last close for scopes that end the day.
+    var end: Date {
+        switch scope {
+        case .overnight: preOpen
+        case .preMarket: regularOpen
+        case .regular: regularClose
+        case .postMarket, .extended, .all: extendedClose
+        }
+    }
+
+    /// Whether a bar stamped exactly on the right edge belongs here.
+    ///
+    /// The 04:00 and 09:30 stamps open the phase that follows, so a night and a
+    /// pre-market window both stop just before them. A close belongs to the
+    /// session it closes, but 20:00 only does so when no next session opens its
+    /// night there: otherwise 20:00 is the next trading day's night start, not
+    /// this day's post endpoint.
+    var endIncludesInstant: Bool {
+        switch scope {
+        case .overnight, .preMarket: false
+        case .regular: true
+        case .postMarket, .extended, .all: !endsAtNextNightOpen
+        }
+    }
+
+    func contains(_ date: Date) -> Bool {
+        guard date >= start else { return false }
+        return endIncludesInstant ? date <= end : date < end
+    }
+
+    /// Phase label for shading. A single-session window is entirely that phase,
+    /// and `all` is the only multi-phase frame.
+    func kind(for date: Date) -> IntradaySessionKind {
+        switch scope {
+        case .overnight: return .overnight
+        case .preMarket: return .pre
+        case .postMarket: return .post
+        case .regular: return .regular
+        case .extended:
+            if date < regularOpen { return .pre }
+            if date > regularClose { return .post }
+            return .regular
+        case .all:
+            if date < preOpen { return .overnight }
+            if date < regularOpen { return .pre }
+            if date < regularClose { return .regular }
+            return .post
+        }
+    }
+
+    init(scope: USIntradayScope, at referenceDate: Date, calendar: Calendar) {
+        self.scope = scope
+        let day = CalendarDay(referenceDate, in: calendar.timeZone)
+        let minute = Self.minuteOfDay(referenceDate, calendar)
+        let state = TradingCalendar.state(of: .us, at: referenceDate)
+        let earlyForDay = ExchangeCalendar.earlyCloseMinutes(.us, on: day)
+
+        // The active trading day: the day the current state belongs to. An
+        // evening leg belongs to the day it runs into, and a closed market to the
+        // last day that finished its extended session — which is what keeps a
+        // holiday morning from showing the holiday itself as a trading day.
+        let activeDay: CalendarDay
+        switch state {
+        case .preMarket, .regular, .postMarket:
+            activeDay = day
+        case .overnight:
+            activeDay = minute >= 20 * 60 ? ExchangeCalendar.nextDay(day) : day
+        case .closed, .lunchBreak:
+            let extendedClose = earlyForDay?.extended ?? 20 * 60
+            activeDay = ExchangeCalendar.isTradingDay(.us, on: day) && minute >= extendedClose
+                ? day : Self.previousTradingDay(before: day)
+        }
+
+        // Every explicit scope anchors on the active trading day, so its frame
+        // stays on the day being traded even with no bars yet. The two legacy
+        // presentations are the exception: until their own session has opened on
+        // that day, they keep showing the previous session — which is what keeps
+        // a regular detail chart on yesterday's close through pre-market and the
+        // night.
+        let owner: CalendarDay
+        switch scope {
+        case .preMarket, .postMarket, .overnight, .all:
+            owner = activeDay
+        case .regular, .extended:
+            let opensAt = scope == .regular ? 9 * 60 + 30 : 4 * 60
+            let opened: Bool
+            if activeDay != day {
+                opened = activeDay < day
+            } else {
+                opened = ExchangeCalendar.isTradingDay(.us, on: day) && minute >= opensAt
+            }
+            owner = opened ? activeDay : Self.previousTradingDay(before: activeDay)
+        }
+
+        let early = ExchangeCalendar.earlyCloseMinutes(.us, on: owner)
+        self.tradingDay = owner
+        self.endsAtNextNightOpen = (early?.extended ?? 20 * 60) == 20 * 60
+            && ExchangeCalendar.isTradingDay(.us, on: ExchangeCalendar.nextDay(owner))
+        self.nightStart = Self.instant(ExchangeCalendar.previousDay(owner), minute: 20 * 60,
+                                       calendar: calendar)
+        self.preOpen = Self.instant(owner, minute: 4 * 60, calendar: calendar)
+        self.regularOpen = Self.instant(owner, minute: 9 * 60 + 30, calendar: calendar)
+        self.regularClose = Self.instant(owner, minute: early?.regular ?? 16 * 60, calendar: calendar)
+        self.extendedClose = Self.instant(owner, minute: early?.extended ?? 20 * 60, calendar: calendar)
+    }
+
+    // MARK: Clock helpers
+
+    static func minuteOfDay(_ date: Date, _ calendar: Calendar) -> Int {
+        let components = calendar.dateComponents([.hour, .minute], from: date)
+        return (components.hour ?? 0) * 60 + (components.minute ?? 0)
+    }
+
+    /// The most recent trading day strictly before `day`. The bound only has to
+    /// clear a holiday run plus a weekend; a market with no verified table trades
+    /// weekdays, so ten probes always find one.
+    static func previousTradingDay(before day: CalendarDay) -> CalendarDay {
+        var candidate = ExchangeCalendar.previousDay(day)
+        for _ in 0..<10 where !ExchangeCalendar.isTradingDay(.us, on: candidate) {
+            candidate = ExchangeCalendar.previousDay(candidate)
+        }
+        return candidate
+    }
+
+    /// An instant on `day` by calendar math, so a DST change moves it with the
+    /// zone instead of by a fixed number of seconds.
+    static func instant(_ day: CalendarDay, minute: Int, calendar: Calendar) -> Date {
+        let base = calendar.date(from: DateComponents(year: day.year, month: day.month, day: day.day))
+            ?? Date(timeIntervalSince1970: 0)
+        return calendar.date(bySettingHour: minute / 60, minute: minute % 60, second: 0, of: base)
+            ?? base
+    }
+
+    /// Whether a historical bar belongs to `scope`, attributed to the trading day
+    /// it runs into — so Sunday evening is Monday's, never Sunday's — using each
+    /// date's own holiday and half-day bounds.
+    ///
+    /// This is the per-bar form of the same rules `init` resolves a frame with,
+    /// kept side by side with it so a historical series and a live frame cannot
+    /// drift apart.
+    static func admits(_ date: Date, scope: USIntradayScope, calendar: Calendar) -> Bool {
+        let day = CalendarDay(date, in: calendar.timeZone)
+        let minute = minuteOfDay(date, calendar)
+        let early = ExchangeCalendar.earlyCloseMinutes(.us, on: day)
+        let regularClose = early?.regular ?? 16 * 60
+        let extendedClose = early?.extended ?? 20 * 60
+
+        // 20:00 opens the *next* trading day's night when one trades. When none
+        // does — a Friday, or an eve before a holiday — it is instead this day's
+        // last post print. The two readings never both apply, so no bar is
+        // counted twice or dropped.
+        let nextTrades = ExchangeCalendar.isTradingDay(
+            .us, on: ExchangeCalendar.nextDay(day))
+        let isEvening = minute >= 20 * 60
+        let isNightStart = isEvening && nextTrades
+        let tradingDay = isNightStart ? ExchangeCalendar.nextDay(day) : day
+        guard ExchangeCalendar.isTradingDay(.us, on: tradingDay) else { return false }
+
+        let inNight = isNightStart || minute < 4 * 60
+        let inPre = !isNightStart && (4 * 60..<(9 * 60 + 30)).contains(minute)
+        let inRegular = !isNightStart && (9 * 60 + 30...regularClose).contains(minute)
+        // A close stamp belongs to the session that closes there only when no
+        // night opens right after it.
+        let inPost = !isNightStart && minute >= regularClose
+            && (minute < extendedClose || ((!nextTrades || extendedClose < 20 * 60) && minute == extendedClose))
+
+        switch scope {
+        case .overnight: return inNight
+        case .preMarket: return inPre
+        case .regular: return inRegular
+        case .postMarket: return inPost
+        case .extended: return inPre || inRegular || inPost
+        case .all: return inNight || inPre || inRegular || inPost
+        }
+    }
 }
 
 /// One exchange trading day expressed in trading minutes. Lunch breaks collapse to a
@@ -26,13 +263,73 @@ public struct IntradayTradingSession: Sendable, Hashable {
     public let preOpen: Date?
     public let postClose: Date?
 
-    public init(market: Market, referenceDate: Date, includesExtendedHours: Bool = false) {
+    /// The explicit US chart scope, or nil for the legacy regular/wing frames.
+    /// Nil on every non-US market.
+    public let usScope: USIntradayScope?
+
+    /// Interior phase boundaries of an explicit `.all` frame in axis order:
+    /// 04:00, 09:30 and the regular close. Empty for every other scope, whose
+    /// window is a single phase with no line to draw inside it.
+    public var sessionBoundaryDates: [Date]
+
+    /// The resolved window behind an explicit scope; nil for legacy frames and
+    /// for every non-US market.
+    let usWindow: USSessionWindow?
+
+    public init(
+        market: Market,
+        referenceDate: Date,
+        includesExtendedHours: Bool = false,
+        usScope: USIntradayScope? = nil
+    ) {
         self.market = market
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = market.timeZone
+
+        // An explicit US scope names one window and resolves it from the trading
+        // day that owns `referenceDate` — not from its calendar date — so a
+        // regular view opened during pre-market or the night still shows the
+        // previous regular session, and a night that has just opened still shows
+        // the day it runs into.
+        if market == .us, let usScope {
+            let window = USSessionWindow(scope: usScope, at: referenceDate, calendar: calendar)
+            self.usScope = usScope
+            self.sessionBoundaryDates = usScope == .all
+                ? [window.preOpen, window.regularOpen, window.regularClose]
+                : []
+            self.usWindow = window
+            morningEnd = nil
+            afternoonStart = nil
+            switch usScope {
+            case .extended:
+                // The legacy presentation: the regular axis with compressed
+                // pre/post wings, just anchored on the resolved trading day.
+                open = window.regularOpen
+                close = window.regularClose
+                preOpen = window.preOpen
+                postClose = window.extendedClose
+            case .regular:
+                open = window.regularOpen
+                close = window.regularClose
+                preOpen = nil
+                postClose = nil
+            case .preMarket, .postMarket, .overnight, .all:
+                // One continuous window drawn at its real width: these cross
+                // phases or midnight, so a wing layout would misstate them.
+                open = window.start
+                close = window.end
+                preOpen = nil
+                postClose = nil
+            }
+            return
+        }
+        self.usScope = nil
+        self.sessionBoundaryDates = []
+        self.usWindow = nil
+
         let day = calendar.startOfDay(for: referenceDate)
-        let earlyClose = ExchangeCalendar.earlyCloseMinutes(market,
-            on: CalendarDay(referenceDate, in: market.timeZone))
+        let exchangeDay = CalendarDay(referenceDate, in: market.timeZone)
+        let earlyClose = ExchangeCalendar.earlyCloseMinutes(market, on: exchangeDay)
         func at(_ hour: Int, _ minute: Int) -> Date {
             calendar.date(bySettingHour: hour, minute: minute, second: 0, of: day) ?? day
         }
@@ -135,6 +432,9 @@ public struct IntradayTradingSession: Sendable, Hashable {
         self.close = close
         self.preOpen = nil
         self.postClose = nil
+        self.usScope = nil
+        self.sessionBoundaryDates = []
+        self.usWindow = nil
     }
 
     /// The same trading session with its boundaries re-read in `reference`'s time
@@ -283,22 +583,39 @@ public struct IntradayTradingSession: Sendable, Hashable {
     public var axisUpperBound: Double { totalMinutes + postAxisMinutes }
 
     public func sessionKind(for date: Date) -> IntradaySessionKind {
+        if let usWindow { return usWindow.kind(for: date) }
         if preOpen != nil, date < open { return .pre }
         if postClose != nil, date > close { return .post }
         return .regular
     }
 
     /// Keeps US intraday bars inside the user-selected chart session across every
-    /// trading day in a historical series. Extended mode intentionally means
-    /// pre-market + regular + post-market (04:00–20:00 ET), not overnight trading.
+    /// trading day in a historical series.
+    ///
+    /// Without an explicit scope this keeps the legacy promise: regular alone, or
+    /// pre-market + regular + post-market (04:00–20:00 ET) — never overnight
+    /// trading. An explicit scope switches to that scope's own strict bounds, so
+    /// the night ends before the 04:00 bar, 20:00 is the next trading day's night
+    /// start rather than this day's post endpoint, a Sunday-evening bar counts as
+    /// Monday's, and each date keeps its own holiday and half-day bounds.
     public static func filterCandles(
         _ candles: [Candle],
         market: Market,
-        includesExtendedHours: Bool
+        includesExtendedHours: Bool,
+        usScope: USIntradayScope? = nil
     ) -> [Candle] {
         guard market == .us else { return candles }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = market.timeZone
+
+        // An explicit scope always resolves per bar, so it can attribute an
+        // evening bar to the day it runs into. Only a nil scope falls back to the
+        // legacy minute windows below, which are what keeps them unchanged.
+        if let usScope {
+            return candles.filter {
+                USSessionWindow.admits($0.time, scope: usScope, calendar: calendar)
+            }
+        }
         let lowerMinute = includesExtendedHours ? 4 * 60 : 9 * 60 + 30
         return candles.filter { candle in
             let day = CalendarDay(candle.time, in: market.timeZone)
@@ -313,7 +630,16 @@ public struct IntradayTradingSession: Sendable, Hashable {
     }
 
     /// Classifies a US intraday bar for subtle pre/post chart shading.
-    public static func usSessionKind(for date: Date) -> IntradaySessionKind {
+    public static func usSessionKind(for date: Date, scope: USIntradayScope? = nil) -> IntradaySessionKind {
+        if scope == .all {
+            switch TradingCalendar.state(of: .us, at: date) {
+            case .overnight: return .overnight
+            case .preMarket: return .pre
+            case .regular: return .regular
+            case .postMarket, .closed: return .post
+            case .lunchBreak: break
+            }
+        }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = Market.us.timeZone
         let components = calendar.dateComponents([.hour, .minute], from: date)
@@ -326,7 +652,13 @@ public struct IntradayTradingSession: Sendable, Hashable {
     }
 
     /// Includes a one-minute tolerance for providers that timestamp the opening/closing bucket edge.
+    ///
+    /// A scope that owns a single phase or the whole day knows exactly which side
+    /// of a boundary a bar belongs to, so it gets no tolerance: a 04:00 bar opens
+    /// pre-market rather than closing the night. The legacy regular and
+    /// extended-wing frames keep the tolerance they have always had.
     public func contains(_ date: Date) -> Bool {
+        if let usWindow { return usWindow.contains(date) }
         let start = preOpen ?? open
         let end = postClose ?? close
         return date >= start.addingTimeInterval(-60) && date <= end.addingTimeInterval(60)
@@ -383,12 +715,31 @@ public struct IntradayTrendSnapshot: Sendable, Hashable {
     public let session: IntradayTradingSession
     public let candles: [Candle]
 
-    public init(candles: [Candle], market: Market, includesExtendedHours: Bool = false, now: Date = .now) {
+    /// `usScope` switches a US chart to an explicit window. Without it the
+    /// legacy anchor rules below apply unchanged.
+    public init(
+        candles: [Candle],
+        market: Market,
+        includesExtendedHours: Bool = false,
+        now: Date = .now,
+        usScope: USIntradayScope? = nil
+    ) {
         // Providers return ascending series; only pay for a sort when one actually arrives unordered.
         var sorted = candles
         if !sorted.isSortedByTime { sorted.sort { $0.time < $1.time } }
-        let extended = includesExtendedHours && market == .us
-        let session = Self.anchorSession(for: sorted, market: market, includesExtendedHours: extended, now: now)
+        let scope = market == .us ? usScope : nil
+        let extended = (includesExtendedHours || scope == .extended) && market == .us
+        // An explicit scope is anchored on the trading day its own clock names,
+        // never on the bars: a day with no bars yet still frames itself, and the
+        // previous day's night cannot leak into it. `now` supplies the anchor so
+        // callers and tests can pin it.
+        let session = Self.anchorSession(
+            for: sorted,
+            market: market,
+            includesExtendedHours: extended,
+            now: now,
+            usScope: scope
+        )
         self.session = session
         self.candles = sorted.filter { session.contains($0.time) }
     }
@@ -406,12 +757,17 @@ public struct IntradayTrendSnapshot: Sendable, Hashable {
         for sorted: [Candle],
         market: Market,
         includesExtendedHours: Bool,
-        now: Date
+        now: Date,
+        usScope: USIntradayScope? = nil
     ) -> IntradayTradingSession {
         func frame(_ date: Date) -> IntradayTradingSession {
             IntradayTradingSession(market: market, referenceDate: date,
-                                   includesExtendedHours: includesExtendedHours)
+                                   includesExtendedHours: includesExtendedHours,
+                                   usScope: usScope)
         }
+        // An explicit scope resolves its own trading day from `now`, so it never
+        // needs a candle to find one.
+        if usScope != nil { return frame(now) }
         guard var probe = sorted.last?.time else { return frame(now) }
         for _ in 0..<6 {
             let candidate = frame(probe)

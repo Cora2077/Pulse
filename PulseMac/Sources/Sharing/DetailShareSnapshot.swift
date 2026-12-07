@@ -24,6 +24,7 @@ struct DetailShareSnapshot {
     /// whose session frame speaks for itself.
     let rangeText: String?
     let includesExtendedHours: Bool
+    let usScope: USIntradayScope?
     let trendCandles: [Candle]
     let stats: [Stat]
     let dayLowText: String?
@@ -48,7 +49,8 @@ struct DetailShareSnapshot {
         updatedAtText: String,
         includesExtendedHours: Bool = false,
         adjustment: CandleAdjustment = .none,
-        capturedAt: Date = .now
+        capturedAt: Date = .now,
+        usScope: USIntradayScope? = nil
     ) {
         self.symbol = symbol
         self.name = name
@@ -64,11 +66,14 @@ struct DetailShareSnapshot {
             ? period.displayName + " · " + (adjustment == .forward ? "前复权" : "不复权")
             : period.displayName
         self.includesExtendedHours = includesExtendedHours
+        self.usScope = period.isIntraday ? usScope : nil
         trendCandles = period == .minute1
             ? IntradayTrendSnapshot(
                 candles: candles,
                 market: symbol.market,
-                includesExtendedHours: includesExtendedHours
+                includesExtendedHours: includesExtendedHours,
+                now: capturedAt,
+                usScope: usScope
             ).candles
             : candles.sorted { $0.time < $1.time }
         rangeText = period == .minute1
@@ -107,7 +112,8 @@ struct DetailShareSnapshot {
     }
 
     @MainActor
-    init(appState: AppState, symbol: SymbolID, period: CandlePeriod, candles: [Candle], adjustment: CandleAdjustment = .none) {
+    init(appState: AppState, symbol: SymbolID, period: CandlePeriod, candles: [Candle],
+         adjustment: CandleAdjustment = .none, usScope: USIntradayScope? = nil) {
         let quote = appState.market.quote(for: symbol)
         self.init(
             symbol: symbol,
@@ -121,7 +127,8 @@ struct DetailShareSnapshot {
                 Date.now.formatted(date: .omitted, time: .shortened)
             ),
             includesExtendedHours: appState.showsExtendedHours(for: symbol),
-            adjustment: adjustment
+            adjustment: adjustment,
+            usScope: usScope
         )
     }
 
@@ -366,7 +373,8 @@ struct DetailShareContent: View {
                 previousClose: snapshot.previousClose,
                 market: snapshot.symbol.market,
                 tint: changeColor,
-                includesExtendedHours: snapshot.includesExtendedHours
+                includesExtendedHours: snapshot.includesExtendedHours,
+                usScope: snapshot.usScope
             )
         } else {
             CandlestickSnapshotView(
@@ -374,7 +382,8 @@ struct DetailShareContent: View {
                 palette: palette,
                 highlightsExtendedHours: snapshot.symbol.market == .us
                     && snapshot.period.isMinuteK
-                    && snapshot.includesExtendedHours
+                    && snapshot.includesExtendedHours,
+                usScope: snapshot.usScope
             )
         }
     }

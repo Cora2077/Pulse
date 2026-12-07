@@ -26,6 +26,10 @@ struct MainInstrumentView: View {
     @State private var pendingTabReturn: MainInstrumentTab?
     @State private var chartMode: MainChartMode = .intraday
     @State private var adjustment: CandleAdjustment = .forward
+    /// US session scope for the intraday surfaces. `nil` follows the app preference, so this
+    /// pane opens on exactly what the watchlist and detail popover open on; picking a value
+    /// here narrows or widens it for this view only.
+    @State private var usScope: USIntradayScope?
     @State private var candles: [Candle] = []
     @State private var candlesKey: CandleCacheKey?
     @State private var isLoadingCandles = false
@@ -114,19 +118,52 @@ struct MainInstrumentView: View {
         }
     }
     private var supportsAdjustment: Bool { CandleAdjustment.supportsChart(symbol, period: chartMode.period) }
+
+    /// Whether this pane offers the session control: US equity/ETF trend and minute K only.
+    private var supportsUSScopeControl: Bool {
+        symbol.market == .us
+            && !appState.isIndex(symbol)
+            && (chartMode == .intraday || chartMode.isIntradayKline)
+    }
+
+    /// The explicit scope, if this instrument and chart mode can carry one. Day and larger
+    /// bars keep whatever extended-hours flag they had; they have no session to choose.
+    private var effectiveUSScope: USIntradayScope? {
+        supportsUSScopeControl ? usScope : nil
+    }
+
+    /// The boolean the core still takes alongside a scope. An explicit scope resolves its own
+    /// window, so this answers "no wings" for it instead of inheriting the preference — a
+    /// `.regular` scope must never grow the pre/post wings the preference would ask for.
+    private var resolvedExtendedHours: Bool {
+        guard effectiveUSScope == nil else { return false }
+        return appState.showsExtendedHours(for: symbol)
+    }
+
+    /// The menu's selection: the explicit scope, else the preference resolved to its closest
+    /// scope. Overnight is never implied — that setting has always meant pre through post.
+    private var usScopeBinding: Binding<USIntradayScope> {
+        Binding(
+            get: {
+                if let usScope { return usScope }
+                return appState.showsExtendedHours(for: symbol) ? .extended : .regular
+            },
+            set: { usScope = $0 }
+        )
+    }
     private var chartAdjustment: CandleAdjustment { supportsAdjustment ? adjustment : .none }
 
     private var chartRequest: CandleCacheKey {
         CandleCacheKey(symbol: symbol, period: chartMode.period, adjustment: chartAdjustment)
     }
     private var isDashboardVisible: Bool {
-        if case .detail(let routedSymbol) = route { return routedSymbol == symbol }
+        if case .detail(let routedSymbol, _) = route { return routedSymbol == symbol }
         return false
     }
 
     var body: some View {
         Group {
-            if case .detail(let routedSymbol) = route, routedSymbol == symbol {
+            if case .detail(let routedSymbol, _) = route, routedSymbol == symbol {
                 dashboard
             } else {
                 routedPage
@@ -234,6 +271,7 @@ struct MainInstrumentView: View {
             selectedTab = .position
             pendingTabReturn = nil
             chartMode = .intraday
+            usScope = nil
             candles = []
             candlesKey = nil
             isLoadingCandles = false
@@ -257,6 +295,9 @@ struct MainInstrumentView: View {
             annotationController.resetTransientState()
             editingDrawing = nil
         }
+        // The scope swaps the bars under the candle window without refetching, so the old
+        // zoom/pan window described a session that is no longer on screen.
+        .onChange(of: effectiveUSScope) { _, _ in candleViewport.reset() }
         .onChange(of: activeIntradaySessionDay) { _, _ in
             guard chartMode == .intraday else { return }
             annotationController.resetTransientState()
@@ -279,7 +320,7 @@ struct MainInstrumentView: View {
                     self.pendingTabReturn = nil
                     route = .detail(symbol)
                 }
-            case .detail(let routedSymbol) where routedSymbol == symbol:
+            case .detail(let routedSymbol, _) where routedSymbol == symbol:
                 pendingTabReturn = nil
             default:
                 break
@@ -305,6 +346,9 @@ struct MainInstrumentView: View {
                 HStack(spacing: 8) {
                     periodPicker
                     if supportsAdjustment { ChartAdjustmentMenu(adjustment: $adjustment) }
+                    if supportsUSScopeControl {
+                        USIntradayScopeMenu(scope: usScopeBinding)
+                    }
                 }
                     .frame(height: 32)
                     .padding(.horizontal, 16)
@@ -709,7 +753,8 @@ struct MainInstrumentView: View {
                     previousClose: quote?.previousClose ?? 0,
                     market: symbol.market,
                     palette: appState.palette,
-                    showsExtendedHours: appState.showsExtendedHours(for: symbol),
+                    showsExtendedHours: resolvedExtendedHours,
+                    usScope: effectiveUSScope,
                     showsPercentageAxis: true,
                     annotations: chartAnnotations
                 )
@@ -720,7 +765,8 @@ struct MainInstrumentView: View {
                     period: chartMode.period,
                     market: symbol.market,
                     highlightsExtendedHours: chartMode.isIntradayKline
-                        && appState.showsExtendedHours(for: symbol),
+                        && resolvedExtendedHours,
+                    usScope: chartMode.isIntradayKline ? effectiveUSScope : nil,
                     transactions: chartMode.period == .day ? appState.watchlist.transactionsForDisplay(symbol) : [],
                     currencyCode: currencyCode,
                     viewport: candleViewport,
@@ -848,6 +894,8 @@ struct MainInstrumentView: View {
 
     /// Intraday annotations are keyed to the loaded chart session, normalized
     /// in the exchange timezone. This also keeps fixture history dates intact.
+    /// A scoped frame owns the trading day it resolves to, so an overnight chart
+    /// keys to the day its night runs into rather than to the night's own open.
     private var activeIntradaySessionDay: Date? {
         guard chartMode == .intraday,
               let timestamp = chartCandles.last?.time ?? sourceCandles.last?.time ?? quote?.timestamp else { return nil }
@@ -856,9 +904,12 @@ struct MainInstrumentView: View {
         let session = IntradayTradingSession(
             market: symbol.market,
             referenceDate: timestamp,
-            includesExtendedHours: appState.showsExtendedHours(for: symbol)
+            includesExtendedHours: resolvedExtendedHours,
+            usScope: effectiveUSScope
         )
-        return calendar.startOfDay(for: session.open)
+        let anchor = session.sessionBoundaryDates.first
+            ?? (effectiveUSScope == .overnight ? session.close : session.open)
+        return calendar.startOfDay(for: anchor)
     }
 
     private func attachDrawingHistoryHandlers() {
@@ -976,7 +1027,8 @@ struct MainInstrumentView: View {
         return IntradayTradingSession.filterCandles(
             raw,
             market: symbol.market,
-            includesExtendedHours: appState.showsExtendedHours(for: symbol)
+            includesExtendedHours: resolvedExtendedHours,
+            usScope: effectiveUSScope
         )
     }
 
@@ -1806,6 +1858,10 @@ struct MainInstrumentView: View {
 
     private var chartMarketIsActive: Bool {
         let state = TradingCalendar.state(of: symbol.market)
+        if let effectiveUSScope, effectiveUSScope == .overnight || effectiveUSScope == .all,
+           state == .overnight {
+            return quote?.sourceID == LongbridgeProvider.providerID && quote?.priceSession == .overnight
+        }
         if symbol.market == .us && !appState.showsExtendedHours(for: symbol) {
             return state == .regular
         }

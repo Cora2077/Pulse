@@ -58,8 +58,8 @@ struct LongbridgeMinuteCandleBackfillTests {
         )
     }
 
-    @Test("Does not backfill when the oldest row is still overnight")
-    func skipsCompleteVisibleSession() throws {
+    @Test("Backfills when the oldest row cuts off part of overnight")
+    func detectsTruncatedOvernight() throws {
         let calendar = Self.exchangeCalendar(.us)
         let day = try #require(
             calendar.date(from: DateComponents(year: 2026, month: 7, day: 29))
@@ -74,13 +74,21 @@ struct LongbridgeMinuteCandleBackfillTests {
         }
 
         #expect(
-            !LongbridgeMinuteCandleBackfill.needsOlderPage(
+            LongbridgeMinuteCandleBackfill.needsOlderPage(
                 candles,
                 market: .us,
                 period: .minute1,
                 latestPageReachedLimit: true
             )
         )
+    }
+
+    @Test("Skips backfill once the page reaches the start of the overnight session")
+    func skipsCompleteOvernight() throws {
+        let calendar = Self.exchangeCalendar(.us)
+        let start = try #require(calendar.date(from: DateComponents(year: 2026, month: 7, day: 28, hour: 20)))
+        let candles = (0..<1_000).map { Self.candle(at: start.addingTimeInterval(Double($0) * 60), close: 100) }
+        #expect(!LongbridgeMinuteCandleBackfill.needsOlderPage(candles, market: .us, period: .minute1, latestPageReachedLimit: true))
     }
 
     @Test("Merge sorts, deduplicates, and prefers the latest page")

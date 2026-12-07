@@ -641,12 +641,18 @@ struct FastRefreshTests {
 
 private actor SparklineRefreshSource: QuoteProvider {
     nonisolated var descriptor: ProviderDescriptor {
-        .init(id: "sparkline-test", name: "Synthetic", markets: [.sh], capabilities: [.quotes, .candles],
-              candlePeriods: [.minute1], suggestedPollInterval: 3600)
+        .init(id: "sparkline-test", name: "Synthetic", markets: [market], capabilities: [.quotes, .candles],
+              candlePeriods: [.minute1], suggestedPollInterval: 3600, overnightMarkets: supportsOvernight ? [market] : [])
     }
     private(set) var calls: [SymbolID: Int] = [:]
+    let market: Market
+    let supportsOvernight: Bool
     let onCandle: (@Sendable () async -> Void)?
-    init(onCandle: (@Sendable () async -> Void)? = nil) { self.onCandle = onCandle }
+    init(market: Market = .sh, supportsOvernight: Bool = false, onCandle: (@Sendable () async -> Void)? = nil) {
+        self.market = market
+        self.supportsOvernight = supportsOvernight
+        self.onCandle = onCandle
+    }
     func quotes(for symbols: [SymbolID]) async throws -> [Quote] {
         symbols.map { .init(symbol: $0, price: 100, previousClose: 99) }
     }
@@ -662,6 +668,31 @@ private actor SparklineRefreshSource: QuoteProvider {
 @Suite("Sparkline history freshness", .serialized)
 @MainActor
 struct SparklineRefreshTests {
+    @Test("A cached US sparkline refreshes at night only on a night-capable route", arguments: [true, false])
+    func overnightRoute(supportsOvernight: Bool) async throws {
+        let harness = try EngineHarness.make(); defer { harness.cleanUp() }
+        let date = try #require(ISO8601DateFormatter().date(from: "2026-12-07T05:00:00Z"))
+        harness.clock.advance(by: date.timeIntervalSince(harness.clock.now()))
+        #expect(TradingCalendar.state(of: .us, at: date) == .overnight)
+        let symbol = SymbolID(market: .us, code: "QQQ")
+        harness.add(symbol)
+        harness.store.apply(sparkline: [.init(time: date.addingTimeInterval(-86_400), open: 100, high: 100, low: 100, close: 100)], for: symbol)
+        let source = SparklineRefreshSource(market: .us, supportsOvernight: supportsOvernight)
+        let engine = harness.engine(providers: [source]); defer { engine.stop() }
+        engine.start()
+        if supportsOvernight {
+            #expect(await harness.wait { await source.count(symbol) == 1 })
+            await harness.settle(engine)
+            harness.clock.advance(by: 30)
+            #expect(await harness.wait { await source.count(symbol) == 2 })
+        } else {
+            await harness.settle(engine)
+            harness.clock.advance(by: 30)
+            await harness.settle(engine)
+            #expect(await source.count(symbol) == 0)
+        }
+    }
+
     @Test("History wakes at 30 seconds even when quotes are only scheduled hourly")
     func independentDeadline() async throws {
         let harness = try EngineHarness.make(); defer { harness.cleanUp() }

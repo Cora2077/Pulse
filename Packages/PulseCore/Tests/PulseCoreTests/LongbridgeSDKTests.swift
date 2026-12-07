@@ -292,6 +292,7 @@ struct LongbridgeSDKTests {
         #expect(quote.previousClose == 55.24)
         #expect(abs(quote.change - 0.17) < 0.000_001)
         #expect(quote.timestamp == overnightAt)
+        #expect(quote.priceSession == .overnight)
         #expect(quote.regularSession?.price == 55.24)
         #expect(quote.regularSession?.previousClose == 55.82)
     }
@@ -337,6 +338,7 @@ struct LongbridgeSDKTests {
         #expect(quote.price == 55.24)
         #expect(quote.previousClose == 55.82)
         #expect(quote.timestamp == regularAt)
+        #expect(quote.priceSession == .regular)
         #expect(quote.regularSession == nil)
         #expect(quote.open == nil)
         #expect(quote.high == nil)
@@ -364,7 +366,8 @@ struct LongbridgeSDKTests {
             volume: 1_000,
             timestamp: overnightAt,
             marketState: .overnight,
-            regularSession: .init(price: 55.24, previousClose: 55.82)
+            regularSession: .init(price: 55.24, previousClose: 55.82),
+            priceSession: .overnight
         )
         let push = LBSDKPushQuote(
             symbol: "CRAK.US",
@@ -388,6 +391,7 @@ struct LongbridgeSDKTests {
         #expect(quote.marketState == .preMarket)
         #expect(quote.price == 55.41)
         #expect(quote.timestamp == overnightAt)
+        #expect(quote.priceSession == .overnight)
         #expect(quote.open == 55.20)
         #expect(quote.high == 55.50)
         #expect(quote.low == 55.10)

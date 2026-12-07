@@ -89,6 +89,13 @@ enum WatchlistDisplayOrder {
         appState: AppState
     ) -> Double? {
         guard let quote = appState.market.quote(for: item.symbol) else { return nil }
+        return value(for: item, option: option, appState: appState, quote: quote)
+    }
+
+    @MainActor
+    static func value(
+        for item: WatchItem, option: WatchlistSortOption, appState: AppState, quote: Quote
+    ) -> Double? {
         if option == .changePercent {
             let change = quote.changePercent
             return change.isFinite ? change : nil

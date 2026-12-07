@@ -10,6 +10,12 @@ import PulseCore
 /// With `showsExtendedHours` (US only), the pre/post-market sessions attach as compressed gray wings on
 /// either side of the regular session, separated by the 9:30 / 16:00 gridlines — the mainstream layout.
 ///
+/// `usScope` (US equity/ETF) narrows that frame to one explicit session choice — regular,
+/// pre/regular/post, overnight only, or the whole trading day — and is authoritative over the
+/// legacy `showsExtendedHours` preference when present. Overnight stretches stay gray in a mixed
+/// day, keep the primary tint when only night is shown, and are shaded behind the line so the
+/// four sessions read apart without a second palette.
+///
 /// Performance: every derived value (snapshot, segments, y-domain, tint) is computed once per body
 /// evaluation and passed down as plain data, and the hover crosshair owns its state in a child view —
 /// mouse movement must never re-evaluate the chart marks (up to ~2000 of them on a US extended day).
@@ -19,12 +25,15 @@ public struct IntradayChartView: View {
     let market: Market
     let palette: ChangePalette
     let showsExtendedHours: Bool
+    /// Explicit US session scope; nil keeps the legacy extended-hours preference behavior.
+    let usScope: USIntradayScope?
     let showsPercentageAxis: Bool
     let annotations: ChartAnnotationConfiguration?
     @State private var crosshairState = IntradayCrosshairState()
 
     public init(candles: [Candle], previousClose: Double, market: Market, palette: ChangePalette,
                 showsExtendedHours: Bool = false,
+                usScope: USIntradayScope? = nil,
                 showsPercentageAxis: Bool = false,
                 annotations: ChartAnnotationConfiguration? = nil) {
         self.candles = candles
@@ -32,16 +41,23 @@ public struct IntradayChartView: View {
         self.market = market
         self.palette = palette
         self.showsExtendedHours = showsExtendedHours
+        self.usScope = usScope
         self.showsPercentageAxis = showsPercentageAxis
         self.annotations = annotations
     }
 
     private static let wingTint = Color.secondary.opacity(0.75)
+    /// Night bars are a shade darker than the pre/post wings so the four sessions stay legible.
+    private static let nightTint = Color.indigo.opacity(0.65)
+    /// Backdrop wash behind overnight stretches in a mixed-day chart.
+    private static let nightShade = Color.indigo.opacity(0.055)
 
     public var body: some View {
         let trend = IntradayTrendSnapshot(candles: candles, market: market,
-                                          includesExtendedHours: showsExtendedHours)
+                                          includesExtendedHours: resolvedExtendedHours,
+                                          usScope: usScope)
         let session = trend.session
+        let nightOnly = usScope == .overnight
         let naturalRange = trend.candles.isEmpty ? nil : ChartPriceRangePolicy.range(
             of: trend.candles.map(\.close) + (validPreviousClose.map { [$0] } ?? [])
         )
@@ -58,8 +74,9 @@ public struct IntradayChartView: View {
             : []
 
         Chart {
+            sessionMarks(session: session, domain: domain)
             marks(segments: segments, session: session, tint: tint,
-                  domainLower: domain.lowerBound)
+                  nightOnly: nightOnly, domainLower: domain.lowerBound)
         }
         .chartXScale(domain: session.axisLowerBound...session.axisUpperBound)
         .chartYScale(domain: domain)
@@ -123,6 +140,8 @@ public struct IntradayChartView: View {
                         market: market,
                         tint: tint,
                         wingTint: Self.wingTint,
+                        sessionKind: session.sessionKind,
+                        nightOnly: nightOnly,
                         formatter: formatter,
                         proxy: proxy,
                         geo: geo
@@ -153,9 +172,10 @@ public struct IntradayChartView: View {
 
     @ChartContentBuilder
     private func marks(segments: [CandleSegment], session: IntradayTradingSession,
-                       tint: Color, domainLower: Double) -> some ChartContent {
+                       tint: Color, nightOnly: Bool,
+                       domainLower: Double) -> some ChartContent {
         ForEach(segments) { segment in
-            let color = segment.kind == .regular ? tint : Self.wingTint
+            let color = color(for: segment.kind, tint: tint, nightOnly: nightOnly)
             ForEach(segment.candles, id: \.time) { candle in
                 LineMark(
                     x: .value("Time", session.minuteOffset(for: candle.time)),
@@ -181,12 +201,65 @@ public struct IntradayChartView: View {
         }
     }
 
-    // MARK: - Trading-minute axis
+    /// Each session keeps one stroke color: the day's own tint for the regular session, the
+    /// muted wing gray for pre/post, and a deeper indigo for overnight. Night keeps the primary
+    /// tint when it is the whole chart — with no regular session beside it, a muted line would
+    /// read as missing data rather than as night trading.
+    private func color(for kind: IntradaySessionKind, tint: Color, nightOnly: Bool) -> Color {
+        switch kind {
+        case .regular: tint
+        case .pre, .post: Self.wingTint
+        case .overnight: nightOnly ? tint : Self.nightTint
+        }
+    }
+
+    private var showsSingleSession: Bool {
+        usScope == .overnight || usScope == .preMarket || usScope == .postMarket
+    }
+
+    @ChartContentBuilder
+    private func sessionMarks(session: IntradayTradingSession, domain: ClosedRange<Double>) -> some ChartContent {
+        if let endOfNight = session.sessionBoundaryDates.first {
+            RectangleMark(
+                xStart: .value("Night Start", session.axisLowerBound),
+                xEnd: .value("Night End", session.minuteOffset(for: endOfNight)),
+                yStart: .value("Night Bottom", domain.lowerBound),
+                yEnd: .value("Night Top", domain.upperBound)
+            )
+            .foregroundStyle(Self.nightShade)
+            .accessibilityHidden(true)
+        }
+        ForEach(session.sessionBoundaryDates, id: \.self) { date in
+            RuleMark(x: .value("Session Boundary", session.minuteOffset(for: date)))
+                .foregroundStyle(.separator.opacity(0.55))
+                .lineStyle(StrokeStyle(lineWidth: 0.5, dash: [2, 2]))
+        }
+    }
+
+    /// The boolean only speaks for the legacy wing frame. An explicit scope resolves its own
+    /// window in the core (timezone, holiday, half day and trading day included), so this
+    /// answers "no wings" for it and never contradicts the scope the caller handed in — in
+    /// particular `.regular` must not inherit a `true` fixture flag and grow wings.
+    private var resolvedExtendedHours: Bool {
+        guard market == .us, usScope != nil else { return showsExtendedHours }
+        return false
+    }
 
     /// Three wall-clock ticks, mainstream-app style (e.g. THS): open at the left edge, close at the
     /// right edge, and the lunch boundary (midday for the US) in between. With extended hours the
     /// edges move out to 4:00 / 20:00 and the 9:30 / 16:00 gridlines double as session separators.
+    /// An all-sessions frame labels its own interior boundaries plus both edges; a single
+    /// extended session (night, pre, or post) labels open / midpoint / close.
     private func xTicks(session: IntradayTradingSession) -> [Double] {
+        let boundaries = session.sessionBoundaryDates.map(session.minuteOffset(for:))
+        if !boundaries.isEmpty {
+            return [session.axisLowerBound] + boundaries + [session.axisUpperBound]
+        }
+        if showsSingleSession, session.axisUpperBound > session.axisLowerBound {
+            // One continuous session: open, midpoint, close — its edges are not 9:30 / 16:00.
+            let mid = (session.axisLowerBound + session.axisUpperBound) / 2
+            return [session.axisLowerBound, mid, session.axisUpperBound]
+        }
         if session.includesExtendedHours {
             return [session.axisLowerBound, 0, session.totalMinutes, session.axisUpperBound]
         }
@@ -204,8 +277,12 @@ public struct IntradayChartView: View {
     /// The compressed wings are too narrow for two time labels each: "4:00" next to "9:30"
     /// (or "16:00" next to "20:00") collides on narrow windows. Name the wings instead —
     /// their exact times are common knowledge and the hover crosshair shows precise values.
+    /// An explicit all-day/night frame prints real times, since its edges carry no such names.
     private func tickLabel(forMinute minute: Double, session: IntradayTradingSession,
                            formatter: DateFormatter) -> String {
+        if labelsClockTimes(in: session) {
+            return formatter.string(from: session.date(forMinute: minute))
+        }
         if session.includesExtendedHours {
             if minute < session.axisLowerBound + 0.5 {
                 return PulseLocalization.localizedString("marketState.preMarket")
@@ -217,11 +294,24 @@ public struct IntradayChartView: View {
         return formatter.string(from: session.date(forMinute: minute))
     }
 
+    /// True when the frame is not the familiar single 9:30–16:00 (or winged) day, so the
+    /// axis prints real clock times instead of the wing names.
+    private func labelsClockTimes(in session: IntradayTradingSession) -> Bool {
+        !session.sessionBoundaryDates.isEmpty || showsSingleSession
+    }
+
     /// Edge labels anchor inward so they hug the plot borders instead of spilling outside.
     /// In extended mode every label leans away from the narrow wings: the wing names lean
     /// inward from the plot edges and the 9:30 / 16:00 boundary times lean into the wide
     /// regular session — a centered 16:00 would collide with "Post" on narrow windows.
+    /// Interior boundaries on a multi-session axis lean toward their own session instead.
     private func tickAnchor(forMinute minute: Double, session: IntradayTradingSession) -> UnitPoint {
+        if labelsClockTimes(in: session) {
+            if minute <= session.axisLowerBound + 0.5 { return .topLeading }
+            if minute >= session.axisUpperBound - 0.5 { return .topTrailing }
+            let center = (session.axisLowerBound + session.axisUpperBound) / 2
+            return minute < center ? .topTrailing : .topLeading
+        }
         if session.includesExtendedHours {
             return minute < session.totalMinutes / 2 ? .topLeading : .topTrailing
         }
@@ -418,7 +508,9 @@ public struct IntradayChartView: View {
             } ?? 0
             if kind != currentKind {
                 segments.append(CandleSegment(id: segments.count, kind: currentKind, candles: current))
-                current = (gap <= breakMinutes ? previous.map { [$0] } ?? [] : []) + [candle]
+                current = session.usScope != .all && gap <= breakMinutes
+                    ? (previous.map { [$0] } ?? []) + [candle]
+                    : [candle]
                 currentKind = kind
             } else if gap > breakMinutes {
                 segments.append(CandleSegment(id: segments.count, kind: currentKind, candles: current))
@@ -438,6 +530,98 @@ private struct CandleSegment: Identifiable {
     let candles: [Candle]
 }
 
+enum USSessionBand {
+    static func kind(for date: Date, scope: USIntradayScope?) -> IntradaySessionKind {
+        IntradayTradingSession.usSessionKind(for: date, scope: scope)
+    }
+
+    /// Whether a scope should tint its extended bands at all. A mixed frame does; a single
+    /// session is all one band, so a wash there would only dim the whole plot.
+    static func shadesMixedSessions(_ scope: USIntradayScope?) -> Bool {
+        guard let scope else { return true }
+        return switch scope {
+        case .extended, .all: true
+        case .regular, .overnight, .preMarket, .postMarket: false
+        }
+    }
+
+    /// Plot tint for a session band behind the candles: night is a shade deeper than the
+    /// pre/post wings, so the four sessions separate without a second candle palette.
+    /// Regular bars carry no tint — they are the chart's own baseline.
+    static func shade(for kind: IntradaySessionKind) -> Color? {
+        switch kind {
+        case .regular: nil
+        case .pre: Color.blue.opacity(0.045)
+        case .post: Color.purple.opacity(0.04)
+        case .overnight: Color.indigo.opacity(0.055)
+        }
+    }
+}
+
+/// Compact, low-prominence session menu for US equity/ETF intraday surfaces. It repeats the
+/// period controls' typography (9pt, secondary until active) so it reads as an annotation to
+/// the chart resolution rather than a second control group.
+public struct USIntradayScopeMenu: View {
+    @Binding private var scope: USIntradayScope
+
+    /// `scope` is non-optional: the owner resolves the app preference into a concrete scope
+    /// before showing the control, so the menu never has to invent a selection.
+    public init(scope: Binding<USIntradayScope>) {
+        _scope = scope
+    }
+
+    /// The four canonical choices. A pre/post-only scope exists for routes that open one
+    /// extended session directly; it stays listed only while it is active, so the menu can
+    /// never misreport what the chart is showing.
+    private var options: [USIntradayScope] {
+        var values: [USIntradayScope] = [.regular, .extended, .overnight, .all]
+        for extra in [USIntradayScope.preMarket, .postMarket] where extra == scope
+            && !values.contains(extra) {
+            values.append(extra)
+        }
+        return values
+    }
+
+    public var body: some View {
+        Menu {
+            Picker(PulseLocalization.localizedString("chart.usSession.title"), selection: $scope) {
+                ForEach(options, id: \.self) { option in
+                    Text(title(for: option)).tag(option)
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "clock")
+                    .font(.system(size: 7.5, weight: .semibold))
+                Text(title(for: scope))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .font(.system(size: 9, weight: scope == .regular ? .medium : .semibold))
+            .foregroundStyle(.secondary)
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(PulseLocalization.localizedString("chart.usSession.title"))
+        .accessibilityLabel(PulseLocalization.localizedString("chart.usSession.title"))
+    }
+
+    private func title(for option: USIntradayScope) -> String {
+        switch option {
+        case .regular: PulseLocalization.localizedString("chart.usSession.regular")
+        case .extended: PulseLocalization.localizedString("chart.usSession.extended")
+        case .overnight: PulseLocalization.localizedString("chart.usSession.overnight")
+        case .all: PulseLocalization.localizedString("chart.usSession.all")
+        case .preMarket: PulseLocalization.localizedString("marketState.preMarket")
+        case .postMarket: PulseLocalization.localizedString("marketState.postMarket")
+        }
+    }
+}
+
 /// Hover crosshair as its own view so `hovered` state changes re-render only these few
 /// shapes and tags, never the chart marks behind them.
 @Observable @MainActor
@@ -452,6 +636,10 @@ private struct IntradayCrosshairOverlay: View {
     let market: Market
     let tint: Color
     let wingTint: Color
+    /// Resolves a bar's session for the dot color; a scope may add overnight bars that the
+    /// frame's regular-only kinds cannot name.
+    let sessionKind: (Date) -> IntradaySessionKind
+    let nightOnly: Bool
     let formatter: DateFormatter
     let proxy: ChartProxy
     let geo: GeometryProxy
@@ -477,7 +665,7 @@ private struct IntradayCrosshairOverlay: View {
                 let py = plot.origin.y + min(max(yPos, 0), plot.height)
                 ChartCrosshair.lines(px: px, py: py, in: plot)
                 Circle()
-                    .fill(session.sessionKind(for: hovered.time) == .regular ? tint : wingTint)
+                    .fill(dotColor(for: hovered))
                     .frame(width: 5, height: 5)
                     .position(x: px, y: py)
                 timeTag(for: hovered, px: px, plot: plot)
@@ -485,6 +673,15 @@ private struct IntradayCrosshairOverlay: View {
             }
         }
         .onChange(of: candles) { _, _ in hoverState.hovered = nil }
+    }
+
+    /// The crosshair dot follows the same session colouring as the line it sits on.
+    private func dotColor(for candle: Candle) -> Color {
+        switch sessionKind(candle.time) {
+        case .regular: tint
+        case .pre, .post: wingTint
+        case .overnight: nightOnly ? tint : wingTint
+        }
     }
 
     /// Snap to the candle closest to the cursor's trading-minute position.

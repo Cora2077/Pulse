@@ -137,6 +137,12 @@ public final class RefreshEngine {
         let overnight = Dictionary(uniqueKeysWithValues: provider.registeredDescriptors.map {
             ($0.id, $0.overnightMarkets)
         })
+        let overnightSparklines = Set(routing.flatMap { providerID, group in
+            group.filter { symbol in
+                symbol.indexID == nil && (overnight[providerID]?.contains(symbol.market) ?? false)
+                    && TradingCalendar.state(of: symbol.market, at: at) == .overnight
+            }
+        })
         var nextDelay: TimeInterval = 60
         for (providerID, group) in routing {
             guard quoteTasks[providerID] == nil else { continue }
@@ -146,7 +152,7 @@ public final class RefreshEngine {
             let remaining = cadence - at.timeIntervalSince(lastPollAt[providerID] ?? .distantPast)
             if remaining <= 0 {
                 startQuotes(for: requested, providerID: providerID, at: at)
-            } else if active {
+            } else if active || requested.contains(where: overnightSparklines.contains) {
                 nextDelay = min(nextDelay, remaining)
             }
         }
@@ -154,9 +160,9 @@ public final class RefreshEngine {
             startNames(for: symbols, at: at)
         }
         if sparklineTask == nil {
-            startSparklines(for: symbols, at: at)
+            startSparklines(for: symbols, overnight: overnightSparklines, at: at)
             if sparklineTask == nil {
-                for symbol in symbols where shouldRefreshSparkline(symbol, at: at) {
+                for symbol in symbols where shouldRefreshSparkline(symbol, overnight: overnightSparklines, at: at) {
                     let remaining = sparklineInterval - at.timeIntervalSince(lastSparklineAt[symbol] ?? .distantPast)
                     nextDelay = min(nextDelay, max(0.05, remaining))
                 }
@@ -243,16 +249,17 @@ public final class RefreshEngine {
         }
     }
 
-    private func shouldRefreshSparkline(_ symbol: SymbolID, at: Date) -> Bool {
-        TradingCalendar.isActive(symbol.market, at: at)
+    private func shouldRefreshSparkline(_ symbol: SymbolID, overnight: Set<SymbolID>, at: Date) -> Bool {
+        overnight.contains(symbol)
+            || TradingCalendar.isActive(symbol.market, at: at)
             || TradingCalendar.isActive(symbol.market, at: at.addingTimeInterval(-35 * 60))
             || (store.sparklines[symbol]?.isEmpty ?? true)
     }
 
-    private func startSparklines(for symbols: [SymbolID], at: Date) {
+    private func startSparklines(for symbols: [SymbolID], overnight: Set<SymbolID>, at: Date) {
         let due = symbols.filter { symbol in
             return at.timeIntervalSince(lastSparklineAt[symbol] ?? .distantPast) >= sparklineInterval
-                && shouldRefreshSparkline(symbol, at: at)
+                && shouldRefreshSparkline(symbol, overnight: overnight, at: at)
         }.enumerated().sorted { lhs, rhs in
             let left = lastSparklineAt[lhs.element] ?? .distantPast
             let right = lastSparklineAt[rhs.element] ?? .distantPast
@@ -364,13 +371,21 @@ public final class RefreshEngine {
     }
 
     private func applyIntradayTrend(_ candles: [Candle], for symbol: SymbolID) {
-        let trend = IntradayTrendSnapshot(candles: candles, market: symbol.market)
+        let sorted = candles.sorted { $0.time < $1.time }
+        let trend = IntradayTrendSnapshot(candles: sorted, market: symbol.market)
         // A fetch that carries no regular-session bars yet (e.g. Yahoo during the US
         // pre-market) must not wipe a sparkline that still shows the prior session.
-        guard !trend.candles.isEmpty || (store.sparklines[symbol]?.isEmpty ?? true) else { return }
+        if trend.candles.isEmpty, let previous = store.sparklines[symbol], !previous.isEmpty {
+            guard symbol.market == .us, let first = sorted.first,
+                  let newest = sorted.last, newest.time >= (previous.last?.time ?? .distantPast) else { return }
+            let combined = previous.filter { $0.time < first.time } + sorted
+            let limit = IntradayTrendSnapshot.recommendedCandleCount(for: symbol.market)
+            store.apply(sparkline: Array(combined.suffix(limit)), for: symbol)
+            return
+        }
         // Store the full series (US bars include pre/post sessions): the watch row and
         // share cards frame it with their own IntradayTrendSnapshot, extended or regular,
         // exactly like the detail chart frames its cache.
-        store.apply(sparkline: candles.sorted { $0.time < $1.time }, for: symbol)
+        store.apply(sparkline: sorted, for: symbol)
     }
 }

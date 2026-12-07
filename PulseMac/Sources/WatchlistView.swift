@@ -22,6 +22,7 @@ private enum PulseExternalLinks {
 }
 
 struct WatchlistView: View {
+    static let usSessionBarHeight: CGFloat = 30
     @ObservedObject private var softwareUpdate = SoftwareUpdateController.shared
     @Environment(AppState.self) private var appState
     @Environment(\.colorScheme) private var colorScheme
@@ -32,6 +33,7 @@ struct WatchlistView: View {
     @Binding var route: PopoverRoute
 
     @Binding var searchSession: SearchSession
+    var referenceDate: Date?
     @FocusState private var searchFieldFocused: Bool
     @State private var searchResults: [SymbolInfo] = []
     @State private var completedSearchQuery: String?
@@ -66,6 +68,7 @@ struct WatchlistView: View {
     }
     @AppStorage("pulse.watchlist.orderMode.v1") private var listOrderMode = WatchlistOrderMode.manual.rawValue
     @AppStorage("pulse.watchlist.sortOption.v1") private var listSortOption = WatchlistSortOption.changePercent.rawValue
+    @AppStorage("pulse.watchlist.usRegularOnly.v1") private var usRegularOnly = false
 
     private enum SearchTerminalState: Equatable {
         case none
@@ -201,10 +204,40 @@ struct WatchlistView: View {
         if appState.sharedWatchlist.items.isEmpty {
             emptyState
         } else {
-            TimelineView(.periodic(from: .now, by: 3600)) { context in
-                watchList(at: context.date)
+            let showsSession = appState.showsUSWatchlistSessionControls
+            let minute = Calendar.current.dateInterval(of: .minute, for: .now)?.start ?? .now
+            TimelineView(.periodic(from: minute, by: showsSession ? 60 : 3600)) { context in
+                let date = referenceDate ?? context.date
+                let session = showsSession ? USWatchlistSession(at: date, regularOnly: usRegularOnly) : nil
+                VStack(spacing: 0) {
+                    if let session { usSessionBar(session) }
+                    watchList(at: date, usSession: session)
+                }
             }
         }
+    }
+
+    private func usSessionBar(_ session: USWatchlistSession) -> some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(session.phase == .closed ? Color.secondary : Color.accentColor)
+                .frame(width: 5, height: 5)
+                .accessibilityHidden(true)
+            Text(PulseLocalization.localizedString(session.phaseLabel))
+                .font(.system(size: 11, weight: .medium))
+            Spacer()
+            Picker(PulseLocalization.localizedString("chart.usSession.title"), selection: $usRegularOnly) {
+                Text(PulseLocalization.localizedString("watchlist.usSession.current")).tag(false)
+                Text(PulseLocalization.localizedString("chart.usSession.regular")).tag(true)
+            }
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .fixedSize()
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: Self.usSessionBarHeight)
+        .overlay(alignment: .bottom) { Divider() }
     }
 
     // MARK: - Floating chrome (header + search field)
@@ -775,12 +808,16 @@ struct WatchlistView: View {
         metricColumnHighWater = measurement
     }
 
-    private var watchRowMetricColumnWidth: CGFloat {
+    private func watchRowMetricColumnWidth(for items: [WatchItem], usSession: USWatchlistSession?) -> CGFloat {
         let mode = appState.settings.watchRowMetricMode
-        let widths = displayedItems().map { item -> CGFloat in
-            let quote = appState.market.quote(for: item.symbol)
+        let widths = items.map { item -> CGFloat in
+            let rawQuote = appState.market.quote(for: item.symbol)
+            let session = appState.isIndex(item.symbol) ? nil : usSession
+            let selection = session?.display(rawQuote)
+            let quote = selection == nil ? rawQuote : selection?.quote
             let metrics = quote.flatMap { PositionMetrics(item: item, quote: $0) }
-            let display = WatchRow.rowMetricDisplay(
+            let display = WatchRow.metricDisplay(
+                selection: selection,
                 quote: quote,
                 metrics: metrics,
                 mode: mode,
@@ -790,7 +827,7 @@ struct WatchlistView: View {
                 records: appState.sharedWatchlist.records(for: item.symbol)
             )
             let priceText = quote.map { PriceFormatter.price($0.price, market: item.symbol.market) } ?? "—"
-            let sessionLabel = appState.isIndex(item.symbol)
+            let sessionLabel = appState.isIndex(item.symbol) || session != nil
                 ? nil
                 : quote?.marketState?.extendedSessionLabel
             return WatchRowColumnLayout.metricWidth(
@@ -816,13 +853,21 @@ struct WatchlistView: View {
         return widths.max() ?? 48
     }
 
-    private var automaticSortValue: ((WatchItem) -> Double?)? {
+    private func automaticSortValue(usSession: USWatchlistSession?) -> ((WatchItem) -> Double?)? {
         guard listOrderMode == WatchlistOrderMode.automatic.rawValue,
               let option = WatchlistSortOption(rawValue: listSortOption) else { return nil }
-        return { WatchlistDisplayOrder.value(for: $0, option: option, appState: appState) }
+        return { item in
+            guard let usSession, !appState.isIndex(item.symbol) else {
+                return WatchlistDisplayOrder.value(for: item, option: option, appState: appState)
+            }
+            let selected = usSession.display(appState.market.quote(for: item.symbol))
+            guard !selected.showsFallback, let quote = selected.quote,
+                  selected.hasChange || (option != .changePercent && option != .todayPnL) else { return nil }
+            return WatchlistDisplayOrder.value(for: item, option: option, appState: appState, quote: quote)
+        }
     }
 
-    private func displayedItems(at date: Date = .now) -> [WatchItem] {
+    private func displayedItems(at date: Date = .now, usSession: USWatchlistSession? = nil) -> [WatchItem] {
         if isReordering, let reorderSymbols {
             let base = appState.sharedWatchlist.items
             let bySymbol = Dictionary(uniqueKeysWithValues: base.map { ($0.symbol, $0) })
@@ -834,7 +879,8 @@ struct WatchlistView: View {
             prioritizeOpenMarkets: appState.settings.prioritizeOpenMarkets,
             at: date,
             bypass: isReordering,
-            sortValue: automaticSortValue
+            sortValue: automaticSortValue(usSession: usSession ?? (appState.showsUSWatchlistSessionControls
+                ? USWatchlistSession(at: date, regularOnly: usRegularOnly) : nil))
         )
     }
 
@@ -1383,13 +1429,13 @@ struct WatchlistView: View {
     /// a row while its context menu is up, and whose AppKit drag session never lands in
     /// the MenuBarExtra panel on macOS 26. Nothing here needs either: rows carry their
     /// own hover treatment, and reordering is a SwiftUI gesture.
-    private func watchList(at date: Date) -> some View {
-        let items = displayedItems(at: date)
+    private func watchList(at date: Date, usSession: USWatchlistSession?) -> some View {
+        let items = displayedItems(at: date, usSession: usSession)
         let titleColumnWidth = watchRowTitleColumnWidth
         let measurement = MetricColumnMeasurement(
             mode: appState.settings.watchRowMetricMode,
             symbols: Set(items.map(\.symbol)),
-            width: watchRowMetricColumnWidth
+            width: watchRowMetricColumnWidth(for: items, usSession: usSession)
         )
         let metricColumnWidth = stableMetricColumnWidth(for: measurement)
         // One switch decides the whole group: every row on this list either shares
@@ -1409,15 +1455,17 @@ struct WatchlistView: View {
                 }
                 ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                     let isDragging = reorderDrag?.originIndex == index
+                    let session = appState.isIndex(item.symbol) ? nil : usSession
                     WatchRow(
                         item: item,
                         titleColumnWidth: titleColumnWidth,
                         metricColumnWidth: metricColumnWidth,
                         isPinned: appState.sharedWatchlist.isPinned(item.symbol),
                         isReordering: isReordering,
-                        sharedAxis: sharedAxis
+                        sharedAxis: sharedAxis,
+                        usSession: session
                     ) {
-                        route = .detail(item.symbol)
+                        route = .detail(item.symbol, usScope: session?.scope == .overnight ? .overnight : nil)
                     }
                     // The detail stop anchors on the first row: one bubble, not one per row.
                     .popover(
@@ -2002,6 +2050,69 @@ struct SearchResultRow: View {
     }
 }
 
+struct USWatchlistSession {
+    struct Display {
+        var quote: Quote?
+        var liveQuote: Quote?
+        var hasChange: Bool
+        var showsFallback: Bool
+    }
+
+    let date: Date
+    let phase: SessionState
+    let scope: USIntradayScope
+    let frame: IntradayTradingSession
+
+    init(at date: Date, regularOnly: Bool) {
+        self.date = date
+        phase = TradingCalendar.state(of: .us, at: date)
+        scope = regularOnly ? .regular : USIntradayScope(state: phase) ?? .regular
+        frame = IntradayTrendSnapshot(candles: [], market: .us, now: date, usScope: scope).session
+    }
+
+    var phaseLabel: String {
+        switch phase {
+        case .preMarket: "marketState.preMarket"
+        case .regular: "chart.usSession.regular"
+        case .postMarket: "marketState.postMarket"
+        case .overnight: "watchlist.usSession.overnight"
+        case .closed, .lunchBreak: "watchlist.usSession.closed"
+        }
+    }
+
+    func display(_ quote: Quote?) -> Display {
+        guard var quote, quote.price.isFinite, quote.price > 0 else {
+            return Display(quote: nil, liveQuote: nil, hasChange: false, showsFallback: false)
+        }
+        let expected: MarketState = switch scope {
+        case .preMarket: .preMarket
+        case .postMarket: .postMarket
+        case .overnight: .overnight
+        case .regular, .all, .extended: .regular
+        }
+        let priceSession = quote.priceSession ?? quote.marketState
+        if (priceSession == expected || (priceSession == nil && expected == .regular)),
+           expected != .overnight || quote.priceSession == .overnight,
+           frame.contains(quote.timestamp),
+           quote.timestamp <= date.addingTimeInterval(60) {
+            if scope != .regular, let close = quote.regularSession?.price { quote.previousClose = close }
+            quote.marketState = expected
+            return Display(quote: quote, liveQuote: quote, hasChange: Self.valid(quote.previousClose), showsFallback: false)
+        }
+        guard let close = quote.regularSession ?? (priceSession == .regular
+            ? Quote.RegularSessionClose(price: quote.price, previousClose: quote.previousClose) : nil),
+            Self.valid(close.price) else {
+            return Display(quote: nil, liveQuote: nil, hasChange: false, showsFallback: false)
+        }
+        quote.price = close.price
+        quote.previousClose = close.previousClose ?? 0
+        return Display(quote: quote, liveQuote: nil, hasChange: Self.valid(quote.previousClose),
+                       showsFallback: scope != .regular || phase == .regular)
+    }
+
+    private static func valid(_ value: Double) -> Bool { value > 0 && value.isFinite }
+}
+
 struct WatchRow: View {
     @Environment(AppState.self) private var appState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -2014,16 +2125,20 @@ struct WatchRow: View {
     /// its own exchange's session, which is the behaviour every group had before
     /// the shared axis existed.
     var sharedAxis: IntradaySharedAxis?
+    var usSession: USWatchlistSession?
     let onOpen: () -> Void
     @State private var hovering = false
 
     var body: some View {
-        let quote = appState.market.quote(for: item.symbol)
-        let change = quote?.change ?? 0
+        let rawQuote = appState.market.quote(for: item.symbol)
+        let selection = usSession?.display(rawQuote)
+        let quote = selection == nil ? rawQuote : selection?.quote
+        let change = selection?.hasChange == false || selection?.showsFallback == true ? 0 : (quote?.change ?? 0)
         let color = appState.palette.color(for: change)
         let metrics = quote.flatMap { PositionMetrics(item: item, quote: $0) }
         let metricMode = appState.settings.watchRowMetricMode
-        let metricDisplay = Self.rowMetricDisplay(
+        let metricDisplay = Self.metricDisplay(
+            selection: selection,
             quote: quote,
             metrics: metrics,
             mode: metricMode,
@@ -2035,7 +2150,7 @@ struct WatchRow: View {
         let priceText = quote.map { PriceFormatter.price($0.price, market: item.symbol.market) } ?? "—"
         // Indices don't trade pre/post; their quote is just the last regular
         // print, so a session label would mislabel it.
-        let sessionLabel = appState.isIndex(item.symbol)
+        let sessionLabel = appState.isIndex(item.symbol) || usSession != nil
             ? nil
             : quote?.marketState?.extendedSessionLabel
 
@@ -2047,9 +2162,11 @@ struct WatchRow: View {
                     titleLabel
                     HStack(spacing: 4) {
                         MarketBadge(market: item.symbol.market)
+                            .fixedSize(horizontal: true, vertical: false)
                         Text(item.symbol.displayCode)
                             .font(.system(size: 10).monospaced())
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                         // A written thesis is invisible otherwise, and the whole
                         // point of writing one is to read it again later.
                         if item.thesis?.isEmpty == false {
@@ -2062,27 +2179,12 @@ struct WatchRow: View {
                         // arrives, which is only useful if it can be seen from
                         // the list. Nothing is stored for this: the row asks
                         // the quote, exactly like the detail block does.
-                        planIndicator(for: item, quote: quote)
+                        planIndicator(for: item, quote: rawQuote)
                     }
                 }
                 .frame(width: titleColumnWidth, alignment: .leading)
 
-                // The list sparkline always frames the regular session: at row
-                // size the pre/post wings read as noise. The detail chart is
-                // where the extended-hours setting applies.
-                //
-                // A group with the shared axis on positions this line against the
-                // reference market's clock instead, so a Korean row and an A-share
-                // row in the same list put the same instant at the same x.
-                IntradaySparklineView(
-                    candles: appState.market.sparklines[item.symbol] ?? [],
-                    previousClose: quote?.previousClose,
-                    market: item.symbol.market,
-                    tint: color,
-                    includesExtendedHours: false,
-                    sharedAxis: sharedAxis,
-                    liveQuote: quote
-                )
+                sparkline(selection: selection, rawQuote: rawQuote, tint: color)
                 .frame(maxWidth: .infinity, minHeight: 30, maxHeight: 30)
             }
             .contentShape(Rectangle())
@@ -2153,6 +2255,52 @@ struct WatchRow: View {
         .onChange(of: isReordering) { _, active in
             if active { hovering = false }
         }
+    }
+
+    @ViewBuilder
+    private func sparkline(selection: USWatchlistSession.Display?, rawQuote: Quote?, tint: Color) -> some View {
+        let candles = appState.market.sparklines[item.symbol] ?? []
+        let quote = selection == nil ? rawQuote : selection?.liveQuote
+        if let usSession, usSession.scope != .regular, quote == nil,
+           !candles.contains(where: { usSession.frame.contains($0.time) }) {
+            Text(PulseLocalization.localizedString(usSession.scope == .overnight
+                ? "watchlist.usSession.missingOvernight" : "watchlist.usSession.missing"))
+                .font(.system(size: 9))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        } else {
+            IntradaySparklineView(
+                candles: candles,
+                previousClose: selection == nil ? rawQuote?.previousClose
+                    : selection.flatMap { $0.hasChange && !$0.showsFallback ? $0.quote?.previousClose : nil },
+                market: item.symbol.market,
+                tint: tint,
+                sharedAxis: sharedAxis,
+                liveQuote: quote,
+                usScope: usSession?.scope,
+                sessionReferenceDate: usSession?.date
+            )
+        }
+    }
+
+    static func metricDisplay(
+        selection: USWatchlistSession.Display?,
+        quote: Quote?,
+        metrics: PositionMetrics?,
+        mode: WatchRowMetricMode,
+        item: WatchItem,
+        palette: ChangePalette,
+        basis: PositionCostBasis,
+        records: [WatchItem]
+    ) -> (text: String, color: Color) {
+        if selection?.showsFallback == true {
+            return (PulseLocalization.localizedString("watchlist.usSession.regularClose"), .secondary)
+        }
+        if selection?.hasChange == false && (mode == .changePercent || mode == .todayPnL) {
+            return ("—", .secondary)
+        }
+        return rowMetricDisplay(quote: quote, metrics: metrics, mode: mode, item: item,
+                                palette: palette, basis: basis, records: records)
     }
 
     /// A filled target once any plan's price has arrived, a hollow scope while

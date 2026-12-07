@@ -749,8 +749,7 @@ actor LongbridgeSDKBridge {
         let requestedCount = max(1, count)
         let latestPageCount = min(requestedCount, LongbridgeMinuteCandleBackfill.apiPageLimit)
         // lb_trade_sessions_t: 0 = Intraday, 100 = All. Fetch all US sessions for
-        // intraday resolutions, then let the chart apply the user's pre/post preference.
-        // Overnight bars may come along too and are removed by the presentation filter.
+        // intraday resolutions, then let each chart apply its selected session.
         let sdkTradeSessions: Int32 = (symbol.market == .us && period.isIntraday) ? 100 : 0
 
         do {
@@ -1394,24 +1393,16 @@ actor LongbridgeSDKBridge {
             : .regular
         var regularSession: Quote.RegularSessionClose?
         if latest.session != .regular {
-            switch marketState {
-            case .preMarket, .postMarket, .overnight:
-                // Keep the regular session's own result alongside an extended-hours
-                // price, even when that latest price came from an earlier extended
-                // bucket (for example, overnight carried into an empty pre-market).
-                regularSession = Quote.RegularSessionClose(
-                    price: regularPrice,
-                    previousClose: previousClose == regularPrice ? nil : previousClose
-                )
-            case .regular, .closed:
-                break
-            }
+            regularSession = Quote.RegularSessionClose(
+                price: regularPrice,
+                previousClose: previousClose == regularPrice ? nil : previousClose
+            )
         }
 
         return Quote(
             symbol: symbol,
             price: latest.price,
-            previousClose: latest.previousClose ?? regularPrice,
+            previousClose: latest.session == .regular ? (latest.previousClose ?? regularPrice) : regularPrice,
             // Longbridge encodes not-yet-produced daily OHLC values as zero
             // before the regular session opens. Zero is missing data here,
             // just as it is for an empty extended-session last_done.
@@ -1433,7 +1424,8 @@ actor LongbridgeSDKBridge {
                 ? Date(timeIntervalSince1970: TimeInterval(latest.timestamp))
                 : receivedAt,
             marketState: marketState,
-            regularSession: regularSession
+            regularSession: regularSession,
+            priceSession: latest.timestamp > 0 ? latest.session : nil
         )
     }
 
@@ -1469,6 +1461,7 @@ actor LongbridgeSDKBridge {
         // valid trade's timestamp along with its price.
         if pushedPrice != nil, push.timestamp > 0 {
             quote.timestamp = Date(timeIntervalSince1970: TimeInterval(push.timestamp))
+            quote.priceSession = marketState
         }
         quote.sourceDelay = LongbridgeQuoteFreshness.effectiveDelay(
             for: quote.symbol,
@@ -1608,11 +1601,8 @@ actor LongbridgeSDKBridge {
 enum LongbridgeMinuteCandleBackfill {
     static let apiPageLimit = 1_000
 
-    /// The extra page is only needed when the latest page is full and its oldest row
-    /// has already cut into a session some chart still displays: the extended chart's
-    /// 04:00–20:00 frame, or — during the overnight/pre-market stretch — the PRIOR
-    /// day's regular session, which the regular-mode sparkline keeps showing while
-    /// "All sessions" rows (overnight + pre alone can be 800) crowd it out of the page.
+    /// Fetch the rest of a truncated full-session view or the prior regular session
+    /// when the current night's candles crowd it out of the latest page.
     static func needsOlderPage(
         _ latest: [Candle],
         market: Market,
@@ -1622,16 +1612,16 @@ enum LongbridgeMinuteCandleBackfill {
         guard market == .us,
               period == .minute1,
               latestPageReachedLimit,
-              let earliest = latest.min(by: { $0.time < $1.time }) else {
+              let earliest = latest.min(by: { $0.time < $1.time }),
+              let newest = latest.max(by: { $0.time < $1.time }) else {
             return false
         }
-        let extended = IntradayTrendSnapshot(
-            candles: latest,
-            market: market,
-            includesExtendedHours: true
-        )
-        guard let preOpen = extended.session.preOpen else { return false }
-        if extended.session.contains(earliest.time),
+        let all = IntradayTradingSession(market: market, referenceDate: newest.time, usScope: .all)
+        if all.contains(earliest.time), earliest.time > all.open.addingTimeInterval(60) {
+            return true
+        }
+        let extended = IntradayTrendSnapshot(candles: latest, market: market, includesExtendedHours: true)
+        if let preOpen = extended.session.preOpen, extended.session.contains(earliest.time),
            earliest.time > preOpen.addingTimeInterval(60) {
             return true
         }

@@ -76,6 +76,86 @@ enum TimeAxisSelfTest {
         } catch { print("PULSE_TIME_AXIS_SELFTEST failed: \(error.localizedDescription)"); return false }
     }
 
+    static func runUSWatchlistSessions() -> Bool {
+        guard CommandLine.arguments.contains("--main-window-demo") else { return false }
+        let state = AppState()
+        let defaults = UserDefaults(suiteName: MainWindowDemo.userDefaultsSuite)!
+        let night = IntradayTrendSnapshot(candles: [], market: .us, now: .now, usScope: .overnight).session
+        let now = night.open.addingTimeInterval(5 * 3_600)
+        let current = USWatchlistSession(at: now, regularOnly: false)
+        let regular = USWatchlistSession(at: now, regularOnly: true)
+        guard current.scope == .overnight, regular.scope == .regular,
+              let group = state.sharedWatchlist.createGroup(named: "夜盘验证") else { return false }
+        let stocks = [("QQQ", "纳指 100 ETF"), ("NVDA", "英伟达"), ("SOXQ", "费城半导体 ETF")]
+        var detailSymbol: SymbolID?
+        for (index, stock) in stocks.enumerated() {
+            let symbol = SymbolID(market: .us, code: stock.0)
+            state.sharedWatchlist.add(.init(symbol: symbol, name: stock.1, type: .equity), to: group)
+            let close = Double((index + 1) * 100)
+            let missing = index == stocks.count - 1
+            let price = missing ? close : close - Double(index) * 4 + 2
+            var quote = Quote(symbol: symbol, price: price, previousClose: 900,
+                              timestamp: missing ? regular.frame.close : now.addingTimeInterval(-60),
+                              marketState: .overnight,
+                              regularSession: .init(price: close, previousClose: close + 1),
+                              priceSession: missing ? .regular : .overnight)
+            let displayed = current.display(quote)
+            guard displayed.showsFallback == missing,
+                  displayed.quote?.price == price,
+                  displayed.quote?.previousClose == (missing ? close + 1 : close),
+                  regular.display(quote).quote?.price == close else { return false }
+            if missing {
+                var previousSession = quote
+                previousSession.timestamp = current.frame.open
+                previousSession.priceSession = .postMarket
+                guard current.display(previousSession).liveQuote == nil else { return false }
+            }
+            quote.previousClose = missing ? close + 1 : close
+            let prior = Self.bars(start: regular.frame.open, minutes: 389, base: close)
+            let overnight = missing ? [] : Self.bars(start: night.open, minutes: 295, base: close)
+            let candles = prior + overnight
+            state.market.apply(quotes: [quote])
+            state.market.apply(sparkline: candles, for: symbol)
+            state.market.cache(candles: candles, for: CandleCacheKey(symbol: symbol, period: .minute1))
+            let priorAll = IntradayTradingSession(market: .us, referenceDate: regular.frame.open, usScope: .all)
+            let older = Self.bars(start: priorAll.open, minutes: Int(priorAll.totalMinutes) - 1, base: close, step: 30)
+            let current = missing ? [] : Self.bars(start: night.open, minutes: 295, base: close, step: 30)
+            state.market.cache(candles: older + current, for: CandleCacheKey(symbol: symbol, period: .minute30))
+            if detailSymbol == nil { detailSymbol = symbol }
+        }
+        guard state.showsUSWatchlistSessionControls, let detailSymbol else { return false }
+        do {
+            for (name, regularOnly, scheme) in [("night", false, ColorScheme.light), ("regular", true, .dark)] {
+                defaults.set(regularOnly, forKey: "pulse.watchlist.usRegularOnly.v1")
+                let list = WatchlistView(route: .constant(.list), searchSession: .constant(SearchSession()), referenceDate: now)
+                    .environment(state).defaultAppStorage(defaults)
+                try render(list, name: "us-\(name)", width: 340, height: 275, scheme: scheme)
+            }
+            let detail = DetailView(symbol: detailSymbol, route: .constant(.detail(detailSymbol, usScope: .overnight)),
+                                    initialUSScope: .overnight).environment(state)
+            try render(detail, name: "us-overnight-detail", width: 340, height: 570, scheme: .light)
+            let allPeriods = DetailView(symbol: detailSymbol, route: .constant(.detail(detailSymbol, usScope: .all)),
+                                        initialPeriod: .minute30, initialUSScope: .all).environment(state)
+            try render(allPeriods, name: "us-all-session-detail", width: 340, height: 570, scheme: .light)
+            print("PULSE_US_WATCHLIST_SESSION_SELFTEST ok renders=4")
+            return true
+        } catch {
+            print("PULSE_US_WATCHLIST_SESSION_SELFTEST failed: \(error)")
+            return false
+        }
+    }
+
+    private static func bars(start: Date, minutes: Int, base: Double, step: Int = 4) -> [Candle] {
+        stride(from: 0, through: minutes, by: step).map { minute in
+            let elapsed = Double(minute)
+            let price = base + sin(elapsed / 17) + sin(elapsed / 4) * 0.3 + elapsed / 230
+            let open = price + sin(elapsed / 21) * 0.7
+            return Candle(time: start.addingTimeInterval(elapsed * 60), open: open,
+                          high: max(open, price) + 0.25, low: min(open, price) - 0.25,
+                          close: price, volume: 100)
+        }
+    }
+
     private static func render<V: View>(_ view: V, name: String, width: CGFloat, height: CGFloat, scheme: ColorScheme) throws {
         let frame = NSRect(x: 0, y: 0, width: width, height: height)
         let hosting = NSHostingView(rootView: view.frame(width: width, height: height)

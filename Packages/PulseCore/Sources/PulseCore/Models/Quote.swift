@@ -49,7 +49,9 @@ public struct Quote: Codable, Sendable, Hashable {
     public var sourceDelay: TimeInterval?
     public var timestamp: Date
     public var marketState: MarketState?
-    /// Present only when `marketState` is an extended session (pre/post/overnight).
+    /// Session of this price when a provider distinguishes it from the current market phase.
+    public var priceSession: MarketState?
+    /// A provider may attach the regular close when the latest price is from extended trading.
     public var regularSession: RegularSessionClose?
 
     public init(symbol: SymbolID, name: String? = nil, price: Double, previousClose: Double,
@@ -57,7 +59,7 @@ public struct Quote: Codable, Sendable, Hashable {
                 volume: Double? = nil, turnover: Double? = nil,
                 currencyCode: String? = nil, sourceID: String? = nil, sourceName: String? = nil,
                 sourceDelay: TimeInterval? = nil, timestamp: Date = .now, marketState: MarketState? = nil,
-                regularSession: RegularSessionClose? = nil) {
+                regularSession: RegularSessionClose? = nil, priceSession: MarketState? = nil) {
         self.symbol = symbol
         self.name = name
         self.price = price
@@ -74,6 +76,7 @@ public struct Quote: Codable, Sendable, Hashable {
         self.timestamp = timestamp
         self.marketState = marketState
         self.regularSession = regularSession
+        self.priceSession = priceSession
     }
 
     public func sourced(by descriptor: ProviderDescriptor) -> Quote {

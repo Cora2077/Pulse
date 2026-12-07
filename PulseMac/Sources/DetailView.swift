@@ -12,6 +12,10 @@ struct DetailView: View {
 
     @State private var period: CandlePeriod = .minute1
     @State private var adjustment: CandleAdjustment = .forward
+    /// Explicit US session scope for minute charts. `nil` means "follow the app preference",
+    /// which is what every existing caller keeps getting; a route can carry a concrete scope
+    /// (the watchlist popover passes `.overnight`) and that wins.
+    @State private var usScope: USIntradayScope?
     @State private var candles: [Candle] = []
     /// What `candles` hold, and by the same token which request they answer for.
     /// A switch leaves the previous period's bars in place for a moment; they
@@ -37,11 +41,18 @@ struct DetailView: View {
     /// hosts the host's tools, so the controller stays in read-only browse mode.
     @State private var annotationController = ChartAnnotationController()
 
-    init(symbol: SymbolID, route: Binding<PopoverRoute>, initialPeriod: CandlePeriod = .minute1, initialAdjustment: CandleAdjustment = .forward) {
+    init(
+        symbol: SymbolID,
+        route: Binding<PopoverRoute>,
+        initialPeriod: CandlePeriod = .minute1,
+        initialAdjustment: CandleAdjustment = .forward,
+        initialUSScope: USIntradayScope? = nil
+    ) {
         self.symbol = symbol
         _adjustment = State(initialValue: initialAdjustment)
         _route = route
         _period = State(initialValue: initialPeriod)
+        _usScope = State(initialValue: initialUSScope)
         // Read-only browse: plan lines show, user drawings never enter the popover.
         annotationController.showsDrawings = false
     }
@@ -103,6 +114,11 @@ struct DetailView: View {
         // Any period switch is the lesson learned, daily or not.
         .onChange(of: period) { _, _ in
             appState.onboarding.completeStep(.kline)
+        }
+        // A scope switch swaps the bars under the candle window without refetching, so the
+        // old zoom/pan described a session that is no longer on screen: snap back to latest.
+        .onChange(of: effectiveUSScope) { _, _ in
+            candleViewport.reset()
         }
         // Real-time push is shared across detail pages for the same symbol.
         .task(id: symbol) {
@@ -207,6 +223,13 @@ struct DetailView: View {
     /// draws goes through here, so a pending switch shows its own loading state
     /// rather than the outgoing period's data.
     private var sourceCandles: [Candle] {
+        if !isFirstLoad, period == .minute1,
+           effectiveUSScope == .overnight || effectiveUSScope == .all,
+           let live = appState.market.sparklines[symbol],
+           let newest = live.last?.time,
+           newest >= ((candlesKey == chartRequest ? candles.last?.time : nil) ?? .distantPast) {
+            return live
+        }
         if candlesKey == chartRequest { return candles }
         // The reload task lands a frame later than the switch itself. Painting
         // the cache here rather than waiting for it closes that frame, so going
@@ -215,14 +238,48 @@ struct DetailView: View {
         return appState.market.cachedCandles(for: chartRequest, maxAge: .infinity) ?? []
     }
 
-    /// Minute K data is fetched with all US sessions so the setting can switch instantly.
-    /// This also removes overnight bars: Pulse's setting promises pre/post, not 24-hour US trading.
+    /// Minute K data is fetched with all US sessions, so a scope switch only ever refilters
+    /// the bars already in hand — never a second request.
     private var chartCandles: [Candle] {
         guard period.isMinuteK else { return sourceCandles }
         return IntradayTradingSession.filterCandles(
             sourceCandles,
             market: symbol.market,
-            includesExtendedHours: appState.showsExtendedHours(for: symbol)
+            includesExtendedHours: resolvedExtendedHours,
+            usScope: effectiveUSScope
+        )
+    }
+
+    /// Whether this page offers the session control at all: the two US intraday surfaces of an
+    /// equity/ETF. Indices compute in regular hours, no other market trades these sessions,
+    /// and day/week/month bars have no session to pick.
+    private var supportsUSScopeControl: Bool {
+        symbol.market == .us && !appState.isIndex(symbol) && (period == .minute1 || period.isMinuteK)
+    }
+
+    /// The explicit scope, if this instrument can carry one. Overnight is never implied by the
+    /// preference: that setting has always meant pre-market through post-market.
+    private var effectiveUSScope: USIntradayScope? {
+        guard supportsUSScopeControl else { return nil }
+        return usScope
+    }
+
+    /// The boolean the core still takes alongside a scope. An explicit scope resolves its own
+    /// window, so this answers "no wings" for it instead of inheriting the preference — a
+    /// `.regular` scope must never grow the pre/post wings the preference would ask for.
+    private var resolvedExtendedHours: Bool {
+        guard effectiveUSScope == nil else { return false }
+        return appState.showsExtendedHours(for: symbol)
+    }
+
+    /// Binding for the scope menu: picking a value records it here and redraws the cached bars.
+    private var usScopeBinding: Binding<USIntradayScope> {
+        Binding(
+            get: {
+                if let usScope { return usScope }
+                return appState.showsExtendedHours(for: symbol) ? .extended : .regular
+            },
+            set: { usScope = $0 }
         )
     }
 
@@ -540,7 +597,8 @@ struct DetailView: View {
             return IntradayTrendSnapshot(
                 candles: allCandles,
                 market: symbol.market,
-                includesExtendedHours: appState.showsExtendedHours(for: symbol)
+                includesExtendedHours: resolvedExtendedHours,
+                usScope: effectiveUSScope
             ).candles
         }
         return Array(allCandles[candleViewport.visibleRange(dataCount: allCandles.count)])
@@ -563,7 +621,8 @@ struct DetailView: View {
                 appState: appState,
                 symbol: symbol,
                 period: period,
-                candles: sharedCandles, adjustment: chartAdjustment
+                candles: sharedCandles, adjustment: chartAdjustment,
+                usScope: period.isIntraday ? effectiveUSScope : nil
             )
             let palette = ChangePalette(redUp: snapshot.redUp)
             let card = PulseShareCard(
@@ -599,7 +658,8 @@ struct DetailView: View {
                 quote: quote,
                 period: period,
                 candles: sharedCandles,
-                includesExtendedHours: appState.showsExtendedHours(for: symbol)
+                includesExtendedHours: resolvedExtendedHours,
+                usScope: period.isIntraday ? effectiveUSScope : nil
             )
             try ClipboardTextExporter.write(snapshot.renderedText())
             showShareFeedback(content: .text, isSuccess: true)
@@ -844,17 +904,33 @@ struct DetailView: View {
                     if supportsAdjustment { ChartAdjustmentMenu(adjustment: $adjustment) }
                 }
                 Spacer(minLength: 0)
+                sessionScopeMenu
                 picker
                     .frame(width: supportsAdjustment ? 220 : 260)
+                    .layoutPriority(1)
             }
 
+            // Longer localizations give the period control its own full row, so the
+            // session menu moves up beside the section title rather than squeezing it.
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 4) {
                     sectionHeaderText(PulseLocalization.localizedString("detail.section.trend"))
                     if supportsAdjustment { ChartAdjustmentMenu(adjustment: $adjustment) }
+                    Spacer(minLength: 0)
+                    sessionScopeMenu
                 }
                 picker
             }
+        }
+    }
+
+    /// The session control sits beside the period picker, not inside it: it narrows what the
+    /// chosen period shows rather than changing the period, and it only exists for the two
+    /// intraday surfaces of a US equity/ETF.
+    @ViewBuilder private var sessionScopeMenu: some View {
+        if supportsUSScopeControl {
+            USIntradayScopeMenu(scope: usScopeBinding)
+                .padding(.horizontal, 2)
         }
     }
 
@@ -895,9 +971,10 @@ struct DetailView: View {
     }
 
     private var minutePeriodMenu: some View {
-        let selected = appState.settings.minuteCandlePeriod.isMinuteK
+        let preferred = appState.settings.minuteCandlePeriod.isMinuteK
             ? appState.settings.minuteCandlePeriod
             : CandlePeriod.minute5
+        let selected = period.isMinuteK ? period : preferred
         return HStack(spacing: 0) {
             // Main segment action: return to the last chosen minute resolution.
             Button {
@@ -1022,7 +1099,9 @@ struct DetailView: View {
     }
 
     /// Intraday annotations are keyed to the loaded chart session, normalized in
-    /// the exchange timezone — the same rule the main window applies.
+    /// the exchange timezone — the same rule the main window applies. A scoped frame
+    /// owns the day it resolves to, so an overnight chart keys to the trading day its
+    /// night belongs to rather than to the calendar date the last print happens on.
     private var intradaySessionDay: Date? {
         guard period == .minute1,
               let timestamp = chartCandles.last?.time ?? sourceCandles.last?.time ?? quote?.timestamp else { return nil }
@@ -1031,9 +1110,12 @@ struct DetailView: View {
         let session = IntradayTradingSession(
             market: symbol.market,
             referenceDate: timestamp,
-            includesExtendedHours: appState.showsExtendedHours(for: symbol)
+            includesExtendedHours: resolvedExtendedHours,
+            usScope: effectiveUSScope
         )
-        return calendar.startOfDay(for: session.open)
+        let anchor = session.sessionBoundaryDates.first
+            ?? (effectiveUSScope == .overnight ? session.close : session.open)
+        return calendar.startOfDay(for: anchor)
     }
 
     @ViewBuilder
@@ -1079,7 +1161,8 @@ struct DetailView: View {
                     previousClose: quote?.previousClose ?? 0,
                     market: symbol.market,
                     palette: appState.palette,
-                    showsExtendedHours: appState.showsExtendedHours(for: symbol),
+                    showsExtendedHours: resolvedExtendedHours,
+                    usScope: effectiveUSScope,
                     showsPercentageAxis: true,
                     annotations: chartAnnotations
                 )
@@ -1091,7 +1174,8 @@ struct DetailView: View {
                     period: period,
                     market: symbol.market,
                     highlightsExtendedHours: period.isMinuteK
-                        && appState.showsExtendedHours(for: symbol),
+                        && resolvedExtendedHours,
+                    usScope: period.isMinuteK ? effectiveUSScope : nil,
                     transactions: period == .day
                         ? appState.watchlist.transactionsForDisplay(symbol)
                         : [],

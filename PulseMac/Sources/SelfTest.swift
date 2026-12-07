@@ -68,6 +68,9 @@ enum SelfTest {
             fflush(stdout)
             exit(passed ? 0 : 1)
         }
+        if CommandLine.arguments.contains("--us-watchlist-session-selftest") {
+            exit(TimeAxisSelfTest.runUSWatchlistSessions() ? 0 : 1)
+        }
         if CommandLine.arguments.contains("--time-axis-selftest") {
             let passed = TimeAxisSelfTest.run()
             fflush(stdout)

@@ -731,6 +731,11 @@ final class AppState {
         settings.showsUSExtendedHours && symbol.market == .us && !isIndex(symbol)
     }
 
+    var showsUSWatchlistSessionControls: Bool {
+        guard let symbols = sharedWatchlist.selectedGroup?.symbols else { return false }
+        return symbols.allSatisfy { $0.market == .us } && symbols.contains { !isIndex($0) }
+    }
+
     private func shortName(for item: WatchItem) -> String {
         // US stocks use the ticker (AAPL is shorter than "Apple Inc."); Chinese names are truncated to the first 5 characters
         if item.symbol.market == .us { return item.symbol.code }

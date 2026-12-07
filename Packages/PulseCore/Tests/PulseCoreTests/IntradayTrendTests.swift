@@ -391,6 +391,287 @@ struct IntradayTrendTests {
         #expect(bounds.end == 15 * 60)
     }
 
+    // MARK: - US session/plot scopes
+
+    /// The overnight leg crosses midnight and belongs to the day it runs into, so
+    /// it is drawn as one continuous 480-minute window rather than a wing.
+    @Test("The overnight scope spans 20:00 to the next 04:00")
+    func overnightScopeCrossesMidnight() throws {
+        let calendar = exchangeCalendar(.us)
+        // 23:00 Wednesday: the night runs into Thursday.
+        let lateWednesday = try #require(calendar.date(from: DateComponents(
+            year: 2026, month: 7, day: 29, hour: 23)))
+        let session = IntradayTradingSession(market: .us, referenceDate: lateWednesday, usScope: .overnight)
+
+        #expect(session.usScope == .overnight)
+        #expect(session.totalMinutes == 480)
+        #expect(session.axisLowerBound == 0 && session.axisUpperBound == 480)
+        #expect(calendar.dateComponents([.day, .hour], from: session.open) == DateComponents(day: 29, hour: 20))
+        #expect(calendar.dateComponents([.day, .hour], from: session.close) == DateComponents(day: 30, hour: 4))
+        #expect(session.sessionBoundaryDates.isEmpty)
+        #expect(session.sessionKind(for: session.open) == .overnight)
+
+        // Midnight reads as four hours in, not as a restart.
+        let midnight = try #require(calendar.date(from: DateComponents(
+            year: 2026, month: 7, day: 30, hour: 0)))
+        #expect(session.minuteOffset(for: midnight) == 240)
+        #expect(session.contains(midnight))
+        // The 04:00 bar belongs to pre-market, not to the night it ends.
+        let four = try #require(calendar.date(from: DateComponents(
+            year: 2026, month: 7, day: 30, hour: 4)))
+        #expect(!session.contains(four))
+        #expect(session.contains(try #require(calendar.date(from: DateComponents(
+            year: 2026, month: 7, day: 30, hour: 3, minute: 59)))))
+    }
+
+    /// `.all` is the proportional frame from the prior 20:00 through this day's
+    /// extended close, with the interior phase boundaries exposed for its axis.
+    @Test("The all-sessions scope runs 20:00 through the extended close")
+    func allScopeSpansTheWholeTradingDay() throws {
+        let calendar = exchangeCalendar(.us)
+        let noon = try #require(calendar.date(from: DateComponents(
+            year: 2026, month: 7, day: 29, hour: 12)))
+        let session = IntradayTradingSession(market: .us, referenceDate: noon, usScope: .all)
+
+        #expect(session.usScope == .all)
+        #expect(session.totalMinutes == 24 * 60)
+        #expect(session.open == (try #require(calendar.date(from: DateComponents(
+            year: 2026, month: 7, day: 28, hour: 20)))))
+        #expect(session.close == (try #require(calendar.date(from: DateComponents(
+            year: 2026, month: 7, day: 29, hour: 20)))))
+
+        // 04:00, 09:30 and the regular close are the boundary lines.
+        #expect(session.sessionBoundaryDates.map {
+            calendar.dateComponents([.day, .hour, .minute], from: $0)
+        } == [
+            DateComponents(day: 29, hour: 4, minute: 0),
+            DateComponents(day: 29, hour: 9, minute: 30),
+            DateComponents(day: 29, hour: 16, minute: 0),
+        ])
+        // Proportional time: the night start is the left edge and midnight is four
+        // hours in, so the axis is a real clock rather than compressed wings.
+        #expect(session.minuteOffset(for: session.open) == 0)
+        #expect(session.minuteOffset(for: try #require(calendar.date(from: DateComponents(
+            year: 2026, month: 7, day: 29, hour: 0)))) == 240)
+
+        // Each phase keeps its own label so shading can follow it.
+        func kind(_ day: Int, _ hour: Int) throws -> IntradaySessionKind {
+            session.sessionKind(for: try #require(calendar.date(from: DateComponents(
+                year: 2026, month: 7, day: day, hour: hour))))
+        }
+        #expect(try kind(28, 21) == .overnight)
+        #expect(try kind(29, 2) == .overnight)
+        #expect(try kind(29, 5) == .pre)
+        #expect(try kind(29, 12) == .regular)
+        #expect(try kind(29, 18) == .post)
+    }
+
+    /// A closed market anchors on the latest *completed* trading day for the
+    /// multi-phase scopes, so a weekend or a holiday never becomes "today".
+    @Test("A closed session anchors the all and overnight scopes on the last completed day")
+    func closedAnchorsOnLatestCompletedTradingDay() throws {
+        let calendar = exchangeCalendar(.us)
+        // Saturday 2026-07-25 07:00 ET — Friday 07-24 is the last session.
+        let saturday = try #require(calendar.date(from: DateComponents(
+            year: 2026, month: 7, day: 25, hour: 7)))
+        #expect(TradingCalendar.state(of: .us, at: saturday) == .closed)
+
+        let all = IntradayTradingSession(market: .us, referenceDate: saturday, usScope: .all)
+        #expect(calendar.dateComponents([.day, .hour], from: all.open) == DateComponents(day: 23, hour: 20))
+        #expect(calendar.dateComponents([.day, .hour], from: all.close) == DateComponents(day: 24, hour: 20))
+
+        let night = IntradayTradingSession(market: .us, referenceDate: saturday, usScope: .overnight)
+        #expect(calendar.dateComponents([.day, .hour], from: night.open) == DateComponents(day: 23, hour: 20))
+        #expect(calendar.dateComponents([.day, .hour], from: night.close) == DateComponents(day: 24, hour: 4))
+
+        // Halloween holiday Thursday 2026-11-26: the multi-phase scopes look back
+        // to Wednesday rather than framing the closed day.
+        let thanksgiving = try #require(calendar.date(from: DateComponents(
+            year: 2026, month: 11, day: 26, hour: 10)))
+        #expect(TradingCalendar.state(of: .us, at: thanksgiving) == .closed)
+        let holidayAll = IntradayTradingSession(market: .us, referenceDate: thanksgiving, usScope: .all)
+        #expect(calendar.dateComponents([.month, .day, .hour], from: holidayAll.open)
+            == DateComponents(month: 11, day: 24, hour: 20))
+        #expect(calendar.dateComponents([.month, .day, .hour], from: holidayAll.close)
+            == DateComponents(month: 11, day: 25, hour: 20))
+    }
+
+    /// The explicit frames stay on the day being traded even with no bars at all,
+    /// and a regular detail opened during the pre-market or the night still shows
+    /// the previous regular session.
+    @Test("Explicit scopes anchor on the active day, or the prior session for regular")
+    func explicitAnchorsWithoutBars() throws {
+        let calendar = exchangeCalendar(.us)
+        func at(_ month: Int, _ day: Int, _ hour: Int) throws -> Date {
+            try #require(calendar.date(from: DateComponents(
+                year: 2026, month: month, day: day, hour: hour)))
+        }
+
+        // 03:00 Wednesday is still Tuesday night's leg, running into Wednesday.
+        let smallHours = try at(7, 29, 3)
+        let night = IntradayTradingSession(market: .us, referenceDate: smallHours, usScope: .overnight)
+        #expect(calendar.dateComponents([.day, .hour], from: night.open) == DateComponents(day: 28, hour: 20))
+        #expect(calendar.dateComponents([.day, .hour], from: night.close) == DateComponents(day: 29, hour: 4))
+        // The all frame belongs to the same trading day.
+        let all = IntradayTradingSession(market: .us, referenceDate: smallHours, usScope: .all)
+        #expect(calendar.dateComponents([.day, .hour], from: all.close) == DateComponents(day: 29, hour: 20))
+
+        // Regular during that night still shows Tuesday's session.
+        let regular = IntradayTradingSession(market: .us, referenceDate: smallHours, usScope: .regular)
+        #expect(calendar.dateComponents([.day, .hour], from: regular.open) == DateComponents(day: 28, hour: 9))
+        #expect(regular.close.timeIntervalSince(regular.open) == 6.5 * 3600)
+
+        // During the pre-market the regular frame is still the previous session.
+        let preTime = try at(7, 29, 6)
+        let regularDuringPre = IntradayTradingSession(market: .us, referenceDate: preTime, usScope: .regular)
+        #expect(calendar.dateComponents([.day, .hour], from: regularDuringPre.open)
+            == DateComponents(day: 28, hour: 9))
+
+        // An empty snapshot keeps that same anchor rather than drifting to now.
+        let snapshot = IntradayTrendSnapshot(candles: [], market: .us, now: preTime, usScope: .regular)
+        #expect(snapshot.session.open == regularDuringPre.open)
+        #expect(snapshot.candles.isEmpty)
+        // The all frame with no bars still frames the day that is being traded.
+        let emptyAll = IntradayTrendSnapshot(candles: [], market: .us, now: preTime, usScope: .all)
+        #expect(calendar.dateComponents([.day, .hour], from: emptyAll.session.close)
+            == DateComponents(day: 29, hour: 20))
+    }
+
+    /// A Sunday-evening bar belongs to Monday, and a holiday evening opens the
+    /// next ordinary session rather than the holiday itself.
+    @Test("Historical bars are attributed to the trading day they run into")
+    func historicalDayAttribution() throws {
+        let calendar = exchangeCalendar(.us)
+        func candle(_ day: Int, _ hour: Int, _ minute: Int = 0, _ close: Double) throws -> Candle {
+            Candle(time: try #require(calendar.date(from: DateComponents(
+                year: 2026, month: 7, day: day, hour: hour, minute: minute))),
+                   open: close, high: close, low: close, close: close)
+        }
+        let candles = [
+            try candle(24, 19, 30, 1),   // Friday post — included
+            try candle(24, 20, 0, 2),    // Friday 20:00: no night follows, so post's last print
+            try candle(26, 20, 0, 3),    // Sunday 20:00 → Monday's night
+            try candle(26, 21, 0, 4),    // Sunday night, still Monday's
+            try candle(27, 3, 59, 5),    // Monday small hours — Monday's night
+            try candle(27, 4, 0, 6),     // 04:00 opens pre-market, not the night
+            try candle(27, 9, 30, 7),    // regular open
+        ]
+        let regular = IntradayTradingSession.filterCandles(
+            candles, market: .us, includesExtendedHours: false, usScope: .regular)
+        #expect(regular.map(\.close) == [7])
+
+        let extended = IntradayTradingSession.filterCandles(
+            candles, market: .us, includesExtendedHours: true, usScope: .extended)
+        #expect(extended.map(\.close) == [1, 2, 6, 7])
+
+        let night = IntradayTradingSession.filterCandles(
+            candles, market: .us, includesExtendedHours: true, usScope: .overnight)
+        // Sunday 20:00 counts; Friday 20:00 does not, because nothing opens a
+        // night into Saturday — it stays Friday's last post print instead.
+        #expect(night.map(\.close) == [3, 4, 5])
+
+        let all = IntradayTradingSession.filterCandles(
+            candles, market: .us, includesExtendedHours: true, usScope: .all)
+        #expect(all.map(\.close) == [1, 2, 3, 4, 5, 6, 7])
+    }
+
+    /// The chart frame itself and the per-bar filter have to agree: whatever a
+    /// frame admits is what a chart draws, boundary stamps included.
+    @Test("The frame and the per-bar filter agree about boundary bars", arguments: USIntradayScope.allCases)
+    func frameAndFilterAgree(scope: USIntradayScope) throws {
+        let calendar = exchangeCalendar(.us)
+        // A normal Thursday noon, so every scope resolves to that same day.
+        let noon = try #require(calendar.date(from: DateComponents(
+            year: 2026, month: 7, day: 30, hour: 12)))
+        let session = IntradayTradingSession(market: .us, referenceDate: noon, usScope: scope)
+
+        // Walk the frame's own day plus the night before it, minute by minute at
+        // the interesting hours and at every phase boundary.
+        var probes: [Date] = []
+        let wednesday = try #require(calendar.date(from: DateComponents(
+            year: 2026, month: 7, day: 29, hour: 0)))
+        var offset = 0.0
+        while offset < 48 * 3600 {
+            probes.append(wednesday.addingTimeInterval(offset))
+            // A minute either side of each quarter hour keeps the scan cheap while
+            // still landing on 04:00, 09:30, 16:00 and 20:00.
+            offset += 15 * 60
+        }
+        probes.append(session.open)
+        probes.append(session.close)
+        probes.append(session.open.addingTimeInterval(-60))
+        probes.append(session.close.addingTimeInterval(-60))
+        probes.append(session.close.addingTimeInterval(60))
+
+        for probe in probes {
+            let filtered = IntradayTradingSession.filterCandles(
+                [Candle(time: probe, open: 1, high: 1, low: 1, close: 1)],
+                market: .us, includesExtendedHours: true, usScope: scope
+            ).count == 1
+            // The filter spans every trading day; the frame owns one. They only
+            // have to agree on a bar the frame could claim at all.
+            if session.contains(probe) { #expect(filtered, "\(scope) drops a bar it frames: \(probe)") }
+        }
+    }
+
+    /// A half day keeps the early regular close and the 17:00 after-hours end,
+    /// and its night still stops at 04:00.
+    @Test("Half days keep their early close in every scope")
+    func halfDayScopes() throws {
+        let calendar = exchangeCalendar(.us)
+        // 2026-11-27 (day after Thanksgiving) closes the regular session at 13:00
+        // and after-hours at 17:00.
+        let noon = try #require(calendar.date(from: DateComponents(
+            year: 2026, month: 11, day: 27, hour: 12)))
+        func at(_ hour: Int) throws -> Date {
+            try #require(calendar.date(from: DateComponents(
+                year: 2026, month: 11, day: 27, hour: hour)))
+        }
+
+        let regular = IntradayTradingSession(market: .us, referenceDate: noon, usScope: .regular)
+        #expect(regular.totalMinutes == 210)
+        #expect(calendar.component(.hour, from: regular.close) == 13)
+
+        let post = IntradayTradingSession(market: .us, referenceDate: noon, usScope: .postMarket)
+        #expect(post.open == (try at(13)))
+        #expect(post.close == (try at(17)))
+        #expect(post.totalMinutes == 240)
+
+        // 17:00 is this half day's own last instant: no next session opens a
+        // night at 17:00, so the closing print survives.
+        #expect(post.contains(try at(17)))
+        #expect(!post.contains(try at(17).addingTimeInterval(60)))
+
+        let all = IntradayTradingSession(market: .us, referenceDate: noon, usScope: .all)
+        #expect(calendar.dateComponents([.day, .hour], from: all.open) == DateComponents(day: 26, hour: 20))
+        #expect(calendar.dateComponents([.day, .hour], from: all.close) == DateComponents(day: 27, hour: 17))
+        #expect(all.totalMinutes == 21 * 60)
+    }
+
+    /// Attribution must not shift on the DST boundaries: the night is 480 real
+    /// minutes in March and November too, because every bound comes from calendar
+    /// math rather than a fixed second count.
+    @Test("Scope bounds survive the DST transitions")
+    func scopeBoundsAcrossDST() throws {
+        let calendar = exchangeCalendar(.us)
+        // 2026-11-01 is the fall-back Sunday; the following Monday night begins
+        // after the change.
+        let monday = try #require(calendar.date(from: DateComponents(
+            year: 2026, month: 11, day: 2, hour: 22)))
+        let night = IntradayTradingSession(market: .us, referenceDate: monday, usScope: .overnight)
+        #expect(calendar.dateComponents([.day, .hour], from: night.open) == DateComponents(day: 2, hour: 20))
+        #expect(calendar.dateComponents([.day, .hour], from: night.close) == DateComponents(day: 3, hour: 4))
+        #expect(night.totalMinutes == 480)
+
+        // Spring forward: 2026-03-08, so Monday 03-09 21:00 is the first night
+        // after the change.
+        let springNight = try #require(calendar.date(from: DateComponents(
+            year: 2026, month: 3, day: 9, hour: 21)))
+        let spring = IntradayTradingSession(market: .us, referenceDate: springNight, usScope: .overnight)
+        #expect(spring.totalMinutes == 480)
+        #expect(calendar.dateComponents([.day, .hour], from: spring.close) == DateComponents(day: 10, hour: 4))
+    }
+
     private func exchangeCalendar(_ market: Market) -> Calendar {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = market.timeZone
