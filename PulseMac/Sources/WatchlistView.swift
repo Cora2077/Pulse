@@ -115,9 +115,6 @@ struct WatchlistView: View {
                 .opacity(searchSession.isActive ? 0 : 1)
                 .allowsHitTesting(!searchSession.isActive)
         }
-        .background {
-            if host == .menuBar { WatchlistPopoverGlass(style: .panel) }
-        }
         // Every enter/exit path (adjust action, Done, sort menu, group switch) funnels
         // through this one state, so the quote-write hold can't leak in either direction.
         .onChange(of: isReordering) { _, active in
@@ -1810,6 +1807,7 @@ struct WatchlistView: View {
 
 /// Compact icon button for popover chrome.
 struct IconButton: View {
+    @Environment(\.pulseHost) private var host
     let systemName: String
     let help: String
     let action: () -> Void
@@ -1825,6 +1823,11 @@ struct IconButton: View {
                     RoundedRectangle(cornerRadius: 5, style: .continuous)
                         .fill(hovering ? Color.primary.opacity(0.08) : .clear)
                 )
+                .background {
+                    if host == .menuBar && (systemName == "chevron.left" || systemName == "chevron.right") {
+                        WatchlistPopoverGlass(style: .toolbar)
+                    }
+                }
         }
         .buttonStyle(.pressable)
         .onHover { hovering = $0 }

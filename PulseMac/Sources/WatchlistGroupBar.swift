@@ -384,7 +384,7 @@ private struct WatchlistGroupTab: View {
 
     private var foreground: Color {
         if isSelected && usesGlass {
-            return colorScheme == .dark ? .white : Color(red: 0.04, green: 0.21, blue: 0.49)
+            return WatchlistPopoverGlass.selectionForeground(for: colorScheme)
         }
         if isSelected { return .accentColor }
         return hovering ? .primary : .secondary

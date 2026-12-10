@@ -368,6 +368,10 @@ struct PopoverRootView: View {
                 return true
             }
         }
+        // A single surface stays behind the pages throughout push/pop and resize.
+        .background {
+            if host == .menuBar { WatchlistPopoverGlass(style: .panel) }
+        }
         .clipped()
         .animation(.snappy(duration: 0.28), value: displayRoute)
         .animation(.snappy(duration: 0.28), value: searchSession.isActive)

@@ -1019,7 +1019,7 @@ struct DetailView: View {
             .help(selected.displayName)
         }
         .font(.system(size: 9, weight: period.isMinuteK ? .semibold : .medium))
-        .foregroundStyle(period.isMinuteK ? .primary : .secondary)
+        .foregroundStyle(periodControlForeground(isSelected: period.isMinuteK))
         .frame(maxWidth: .infinity)
         .background {
             periodSelectionBackground(isSelected: period.isMinuteK)
@@ -1035,7 +1035,7 @@ struct DetailView: View {
             .minimumScaleFactor(0.85)
             .fixedSize(horizontal: true, vertical: false)
             .font(.system(size: 9, weight: isSelected ? .semibold : .medium))
-            .foregroundStyle(isSelected ? .primary : .secondary)
+            .foregroundStyle(periodControlForeground(isSelected: isSelected))
             .frame(maxWidth: .infinity)
             .frame(height: 20)
             .contentShape(Rectangle())
@@ -1044,9 +1044,16 @@ struct DetailView: View {
             }
     }
 
+    private func periodControlForeground(isSelected: Bool) -> Color {
+        guard isSelected else { return .secondary }
+        return host == .menuBar ? WatchlistPopoverGlass.selectionForeground(for: colorScheme) : .primary
+    }
+
     @ViewBuilder
     private func periodSelectionBackground(isSelected: Bool) -> some View {
-        if isSelected {
+        if isSelected && host == .menuBar {
+            WatchlistPopoverGlass(style: .selection)
+        } else if isSelected {
             RoundedRectangle(cornerRadius: 4, style: .continuous)
                 .fill(Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.10))
                 .overlay(

@@ -21,9 +21,42 @@ enum PopoverResizeSelfTest {
         }
         expect(appState.watchlist.syncSnapshot() == baseline, "resizing must not change any holdings, plans or accounts")
         checkWatchlistChrome()
+        checkRouteAppearance(appState)
         for failure in failures { print("PULSE_POPOVER_RESIZE_SELFTEST failure: \(failure)") }
         print("PULSE_POPOVER_RESIZE_SELFTEST \(failures.isEmpty ? "passed" : "failed")")
         return failures.isEmpty
+    }
+
+    private static func checkRouteAppearance(_ state: AppState) {
+        guard let symbol = MainWindowDemo.infos.first?.symbol else { return }
+        var routes: [(String, PopoverRoute)] = [
+            ("watchlist", .list), ("detail", .detail(symbol)), ("profile", .profile(symbol)),
+            ("position", .position(symbol, .list)), ("trade", .trade(symbol, .buy, .list)),
+            ("trade-history", .transactions(symbol, .list)), ("calibration", .calibrate(symbol, .list)),
+            ("plans", .planList), ("plan-editor", .plan(symbol, nil, .list)),
+            ("settings", .settings), ("appearance", .appearanceSettings), ("data", .dataSettings),
+            ("provider-list", .providerList(.builtin)), ("longbridge", .providerDetail("longbridge")),
+            ("fuyao", .providerDetail("fuyao")), ("mcp", .mcpSettings)
+        ]
+        if let transaction = state.watchlist.item(for: symbol)?.transactions.first {
+            routes.append(("trade-edit", .editTrade(symbol, transaction.id, .list)))
+        }
+        for scheme in [ColorScheme.light, .dark] {
+            let suffix = scheme == .dark ? "dark" : "light"
+            for (name, route) in routes {
+                let (window, hosting) = makeRoot(state, scheme: scheme, host: .menuBar, height: 420, route: route)
+                defer { window.orderOut(nil) }
+                settle(hosting)
+                guard let bitmap = capture(hosting, name: "watchlist-\(name)-\(suffix).png"),
+                      let color = bitmap.colorAt(x: 6, y: bitmap.pixelsHigh - 6)?.usingColorSpace(.deviceRGB) else {
+                    expect(false, "\(name) must render the menu-bar panel in \(suffix) mode")
+                    continue
+                }
+                expect(color.blueComponent - color.redComponent > 0.012,
+                       "\(name) must carry the cool menu-bar backdrop through the resize strip in \(suffix) mode")
+            }
+        }
+        print("PULSE_POPOVER_ROUTE_APPEARANCE checked=\(2 * routes.count)")
     }
 
     private static func checkWatchlistChrome() {
@@ -52,8 +85,6 @@ enum PopoverResizeSelfTest {
         let (window, hosting) = host(root, scheme: .light, height: 380, width: 340)
         defer { window.orderOut(nil) }
         settle(hosting)
-        capture(hosting, name: "watchlist-chrome-light.png")
-
         func click(_ x: CGFloat, _ y: CGFloat) {
             let local = NSPoint(x: x, y: hosting.isFlipped ? y : hosting.bounds.height - y)
             let position = hosting.convert(local, to: nil)
@@ -236,8 +267,8 @@ enum PopoverResizeSelfTest {
     }
 
     private static func makeRoot(_ state: AppState, scheme: ColorScheme, host: PulseHost, height: CGFloat,
-                                 width: CGFloat = 340) -> (NSPanel, NSHostingView<AnyView>) {
-        let root = AnyView(PopoverRootView(initialRoute: .planList)
+                                 width: CGFloat = 340, route: PopoverRoute = .planList) -> (NSPanel, NSHostingView<AnyView>) {
+        let root = AnyView(PopoverRootView(initialRoute: route)
             .environment(state).environment(\.pulseHost, host).environment(\.colorScheme, scheme)
             .background(Color(nsColor: .windowBackgroundColor)))
         return Self.host(root, scheme: scheme, height: height, width: width)
@@ -295,22 +326,27 @@ enum PopoverResizeSelfTest {
         }
     }
 
-    private static func capture(_ view: NSView, name: String) {
+    @discardableResult
+    private static func capture(_ view: NSView, name: String) -> NSBitmapImageRep? {
         do {
             let directory = URL(fileURLWithPath: "build/artifacts/popover-resize", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else {
-                expect(false, "native render bitmap must allocate"); return
+                expect(false, "native render bitmap must allocate"); return nil
             }
             view.cacheDisplay(in: view.bounds, to: bitmap)
             guard let data = bitmap.representation(using: .png, properties: [:]) else {
-                expect(false, "native render must encode"); return
+                expect(false, "native render must encode"); return nil
             }
             try data.write(to: directory.appendingPathComponent(name))
             if CommandLine.arguments.contains("--export-render-base64") {
                 print("PULSE_RENDER_BASE64 \(name) \(data.base64EncodedString())")
             }
-        } catch { expect(false, "native render failed: \(error)") }
+            return bitmap
+        } catch {
+            expect(false, "native render failed: \(error)")
+            return nil
+        }
     }
 
     private static func expect(_ value: Bool, _ message: String) {

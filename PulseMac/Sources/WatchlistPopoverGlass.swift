@@ -9,6 +9,10 @@ struct WatchlistPopoverGlass: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
+    static func selectionForeground(for scheme: ColorScheme) -> Color {
+        scheme == .dark ? .white : Color(red: 0.04, green: 0.21, blue: 0.49)
+    }
+
     var body: some View {
         Group {
             if style == .panel {
