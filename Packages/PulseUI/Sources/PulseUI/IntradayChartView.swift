@@ -138,6 +138,7 @@ public struct IntradayChartView: View {
                         candles: trend.candles,
                         session: session,
                         market: market,
+                        previousClose: previousClose,
                         tint: tint,
                         wingTint: Self.wingTint,
                         sessionKind: session.sessionKind,
@@ -634,6 +635,7 @@ private struct IntradayCrosshairOverlay: View {
     let candles: [Candle]
     let session: IntradayTradingSession
     let market: Market
+    let previousClose: Double
     let tint: Color
     let wingTint: Color
     /// Resolves a bar's session for the dot color; a scope may add overnight bars that the
@@ -702,10 +704,14 @@ private struct IntradayCrosshairOverlay: View {
             .position(x: x, y: min(plot.maxY + 9, geo.size.height - 8))
     }
 
-    /// Price tag over the trailing y-axis strip, vertically centered on the crosshair.
+    /// Price and change aligned to the trailing edge at the crosshair height.
     private func priceTag(for candle: Candle, py: CGFloat) -> some View {
-        let text = PriceFormatter.price(candle.close, market: market)
+        let price = PriceFormatter.price(candle.close, market: market)
+        let change = ChartPriceRangePolicy.percentageChange(price: candle.close, previousClose: previousClose)
+        let text = change.map { "\(price)  \(PriceFormatter.percent($0))" } ?? price
         return CrosshairTag(text: text)
-            .position(x: geo.size.width - ChartCrosshair.tagWidth(text) / 2, y: py)
+            .frame(width: geo.size.width, alignment: .trailing)
+            .position(x: geo.size.width / 2, y: py)
+            .allowsHitTesting(false)
     }
 }
