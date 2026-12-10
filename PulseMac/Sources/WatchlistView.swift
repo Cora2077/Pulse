@@ -27,7 +27,6 @@ struct WatchlistView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.pulseHost) private var host
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismissWindow) private var dismissWindow
@@ -53,9 +52,6 @@ struct WatchlistView: View {
     @State private var reorderRowHeight: CGFloat = 46
     @State private var shareFeedback: ShareFeedback?
     @State private var hostWindow: NSWindow?
-    @State private var showsMoreMenu = false
-    @FocusState private var focusedMoreItem: WatchlistMoreItem?
-    @FocusState private var moreButtonFocused: Bool
     /// Widest metric column seen for the current list and metric mode. Prices
     /// print only the decimals the tick needs, so one quote can gain or lose a
     /// digit between refreshes; sizing the column from the live text alone
@@ -119,8 +115,9 @@ struct WatchlistView: View {
                 .opacity(searchSession.isActive ? 0 : 1)
                 .allowsHitTesting(!searchSession.isActive)
         }
-        .accessibilityHidden(showsMoreMenu)
-        .overlayPreferenceValue(WatchlistMoreAnchor.self, moreMenuOverlay)
+        .background {
+            if host == .menuBar { WatchlistPopoverGlass(style: .panel) }
+        }
         // Every enter/exit path (adjust action, Done, sort menu, group switch) funnels
         // through this one state, so the quote-write hold can't leak in either direction.
         .onChange(of: isReordering) { _, active in
@@ -145,9 +142,6 @@ struct WatchlistView: View {
             }
         }
         .onAppear { maybeStartTour() }
-        .onChange(of: usesExpandingMoreMenu) { _, available in
-            if !available { showsMoreMenu = false }
-        }
         .task(id: tBoardQuoteInterests) {
             let symbols = tBoardQuoteInterests
             let controller = appState.detailMarketData
@@ -165,7 +159,6 @@ struct WatchlistView: View {
         // Only the host currently carrying the tour may pause it: the panel
         // closing must not interrupt a bubble shown in the pinned window.
         .onDisappear {
-            showsMoreMenu = false
             if isTourHost { appState.onboarding.pauseTour() }
         }
         .onChange(of: appState.sharedWatchlist.allItems.isEmpty) { _, isEmpty in
@@ -174,7 +167,6 @@ struct WatchlistView: View {
             maybeStartTour()
         }
         .onChange(of: searchSession.isActive) { _, active in
-            closeMoreMenu()
             if active {
                 // Opening search is the search step performed; later steps pause.
                 appState.onboarding.completeStep(.search)
@@ -184,7 +176,6 @@ struct WatchlistView: View {
             }
         }
         .onChange(of: route) { _, newRoute in
-            closeMoreMenu()
             if newRoute == .list {
                 maybeStartTour()
             } else {
@@ -277,194 +268,111 @@ struct WatchlistView: View {
         }
     }
 
-    private var moreMenuContent: some View {
-        ForEach(WatchlistMoreItem.allCases, id: \.self) { item in
-            if item.hasDivider { Divider() }
-            moreMenuItem(item, presented: false)
+    @ViewBuilder private var moreMenuContent: some View {
+        Button {
+            openWindow(id: MainWindow.id)
+            MainWindow.activate()
+        } label: {
+            Label(PulseLocalization.localizedString("main.openWindow"), systemImage: "macwindow")
         }
-    }
+        Divider()
+        Menu {
+            ForEach(WatchRowMetricMode.allCases, id: \.self) { mode in
+                Toggle(mode.displayName, isOn: metricModeBinding(mode))
+            }
+        } label: {
+            Text(PulseLocalization.localizedString("watchlist.menu.display"))
+        }
+        Divider()
+        Menu {
+            // State group: where the current order comes from (checkmark semantics).
+            Toggle(
+                PulseLocalization.localizedString("watchlist.sort.manual"),
+                isOn: orderModeBinding(.manual)
+            )
 
-    @ViewBuilder
-    private func moreMenuItem(_ item: WatchlistMoreItem, presented: Bool) -> some View {
-        switch item {
-        case .openWindow:
+            Divider()
+
+            ForEach(WatchlistSortOption.allCases) { option in
+                Toggle(option.title, isOn: sortOptionBinding(option))
+            }
+
+            Divider()
+
+            // Action: enter the drag-to-reorder state for the arrangement on screen.
             Button {
-                closeMoreMenu()
-                openMainWindow()
+                beginAdjustingOrder()
             } label: {
-                Label(PulseLocalization.localizedString("main.openWindow"), systemImage: "macwindow")
+                Text(PulseLocalization.localizedString(
+                    isReordering ? "watchlist.sort.adjustActive" : "watchlist.sort.adjust"
+                ))
             }
-        case .display:
-            Menu {
-                ForEach(WatchRowMetricMode.allCases, id: \.self) { mode in
-                    Toggle(mode.displayName, isOn: moreMenuBinding(metricModeBinding(mode)))
-                }
-            } label: {
-                moreSubmenuLabel("watchlist.menu.display", presented: presented)
-            }
-        case .sort:
-            Menu {
-                Toggle(PulseLocalization.localizedString("watchlist.sort.manual"),
-                       isOn: moreMenuBinding(orderModeBinding(.manual)))
-                Divider()
-                ForEach(WatchlistSortOption.allCases) { option in
-                    Toggle(option.title, isOn: moreMenuBinding(sortOptionBinding(option)))
-                }
-                Divider()
-                Button {
-                    closeMoreMenu()
-                    beginAdjustingOrder()
-                } label: {
-                    Text(PulseLocalization.localizedString(
-                        isReordering ? "watchlist.sort.adjustActive" : "watchlist.sort.adjust"
-                    ))
-                }
-                .disabled(isReordering)
-            } label: {
-                moreSubmenuLabel("watchlist.menu.sort", presented: presented)
-            }
-        case .website:
-            moreButton("action.openWebsite") { NSWorkspace.shared.open(PulseExternalLinks.website) }
-        case .github:
-            moreButton("action.openGitHub") { NSWorkspace.shared.open(PulseExternalLinks.github) }
-        case .feedback:
-            Menu {
-                Button {
-                    closeMoreMenu()
-                    emailFeedback()
-                } label: {
-                    Text(PulseLocalization.localizedString("feedback.email", SupportLinks.supportEmail))
-                }
-                moreButton("feedback.copyDiagnostics") {
-                    let copied = SupportDiagnostics.copyReport(appState: appState, host: host)
-                    showShareFeedback(content: .diagnostics, isSuccess: copied)
-                }
-            } label: {
-                moreSubmenuLabel("feedback.menu", presented: presented)
-            }
-        case .updates:
-            moreButton("watchlist.menu.checkForUpdates") { softwareUpdate.checkForUpdates() }
-                .badge(softwareUpdate.availableUpdate.map { Text($0.displayVersion) })
-                .disabled(!softwareUpdate.isConfigured)
-        case .settings:
-            moreButton("settings.title") { route = .settings }
-        case .quit:
-            moreButton("action.quitPulse") { NSApplication.shared.terminate(nil) }
+            .disabled(isReordering)
+        } label: {
+            Text(PulseLocalization.localizedString("watchlist.menu.sort"))
+        }
+        Divider()
+        Button {
+            NSWorkspace.shared.open(PulseExternalLinks.website)
+        } label: {
+            Text(PulseLocalization.localizedString("action.openWebsite"))
+        }
+        Button {
+            NSWorkspace.shared.open(PulseExternalLinks.github)
+        } label: {
+            Text(PulseLocalization.localizedString("action.openGitHub"))
+        }
+        Menu {
+            feedbackMenuContent
+        } label: {
+            Text(PulseLocalization.localizedString("feedback.menu"))
+        }
+        Divider()
+        updateMenuItem
+        Button {
+            route = .settings
+        } label: {
+            Text(PulseLocalization.localizedString("settings.title"))
+        }
+        Divider()
+        Button {
+            NSApplication.shared.terminate(nil)
+        } label: {
+            Text(PulseLocalization.localizedString("action.quitPulse"))
         }
     }
 
-    private func moreButton(_ key: String, action: @escaping () -> Void) -> some View {
-        Button(PulseLocalization.localizedString(key)) {
-            closeMoreMenu()
-            action()
+    /// Mail, with the address spelled out in the item itself so someone without a
+    /// mail client still learns where to write, and the diagnostics report that
+    /// goes with the mail.
+    @ViewBuilder private var feedbackMenuContent: some View {
+        Button {
+            emailFeedback()
+        } label: {
+            Text(PulseLocalization.localizedString("feedback.email", SupportLinks.supportEmail))
+        }
+        Button {
+            let copied = SupportDiagnostics.copyReport(appState: appState, host: host)
+            showShareFeedback(content: .diagnostics, isSuccess: copied)
+        } label: {
+            Text(PulseLocalization.localizedString("feedback.copyDiagnostics"))
         }
     }
 
-    private func moreSubmenuLabel(_ key: String, presented: Bool) -> some View {
-        Text(PulseLocalization.localizedString(key))
-            .frame(maxWidth: presented ? .infinity : nil, alignment: .leading)
-    }
-
-    private func moreMenuBinding(_ binding: Binding<Bool>) -> Binding<Bool> {
-        Binding(get: { binding.wrappedValue }, set: {
-            binding.wrappedValue = $0
-            closeMoreMenu()
-        })
-    }
-
-    private func openMainWindow() {
-        openWindow(id: MainWindow.id)
-        MainWindow.activate()
-    }
-
-    private var usesExpandingMoreMenu: Bool {
-        if #available(macOS 26, *) {
-            return host == .menuBar && !reduceMotion && !reduceTransparency
+    /// A fixed "Check for Updates…" entry that, while a newer build is known,
+    /// carries the version as a native menu badge — the treatment System
+    /// Settings gives Software Update. The label never changes, so the entry
+    /// stays where users expect it; the dot on the icon does the noticing and
+    /// the badge names the version. Either way it opens Sparkle's own alert,
+    /// which carries the release notes.
+    private var updateMenuItem: some View {
+        Button {
+            softwareUpdate.checkForUpdates()
+        } label: {
+            Text(PulseLocalization.localizedString("watchlist.menu.checkForUpdates"))
         }
-        return false
-    }
-
-    private func closeMoreMenu(restoringFocus: Bool = false) {
-        guard showsMoreMenu else { return }
-        withAnimation(.easeOut(duration: 0.18)) { showsMoreMenu = false }
-        if restoringFocus { moreButtonFocused = true }
-    }
-
-    @available(macOS 26, *)
-    private var expandedMoreMenu: some View {
-        VStack(alignment: .leading, spacing: 1) {
-            ForEach(WatchlistMoreItem.allCases, id: \.self) { item in
-                if item.hasDivider { Divider().padding(.vertical, 1) }
-                moreMenuItem(item, presented: true)
-                    .focusable(item != .updates || softwareUpdate.isConfigured)
-                    .focusEffectDisabled()
-                    .focused($focusedMoreItem, equals: item)
-                    .background {
-                        if focusedMoreItem == item {
-                            RoundedRectangle(cornerRadius: 5).fill(Color.primary.opacity(0.08))
-                        }
-                    }
-            }
-        }
-        .font(.system(size: 12))
-        .buttonStyle(WatchlistMenuRowStyle())
-        .menuStyle(.borderlessButton)
-        .padding(6)
-    }
-
-    private func moveMoreFocus(_ direction: MoveCommandDirection) {
-        guard direction == .up || direction == .down else { return }
-        let items = WatchlistMoreItem.allCases.filter { $0 != .updates || softwareUpdate.isConfigured }
-        let step = direction == .up ? -1 : 1
-        if let focusedMoreItem, let index = items.firstIndex(of: focusedMoreItem) {
-            self.focusedMoreItem = items[(index + step + items.count) % items.count]
-        } else {
-            focusedMoreItem = direction == .up ? items.last : items.first
-        }
-    }
-
-    @ViewBuilder
-    private func moreMenuOverlay(anchor: Anchor<CGRect>?) -> some View {
-        if #available(macOS 26, *), usesExpandingMoreMenu, let anchor {
-            GeometryReader { geometry in
-                if showsMoreMenu {
-                    let trigger = geometry[anchor]
-                    let width = min(236, geometry.size.width - 24)
-                    ZStack(alignment: .topTrailing) {
-                        Color.clear
-                            .contentShape(Rectangle())
-                            .onTapGesture { closeMoreMenu(restoringFocus: true) }
-                            .accessibilityHidden(true)
-
-                        ViewThatFits(in: .vertical) {
-                            expandedMoreMenu
-                            ScrollView { expandedMoreMenu }
-                        }
-                        .frame(width: width)
-                        .glassEffect(.regular, in: .rect(cornerRadius: 12))
-                        .defaultFocus($focusedMoreItem, .openWindow)
-                        .onAppear { focusedMoreItem = .openWindow }
-                        .onKeyPress(.upArrow) {
-                            moveMoreFocus(.up)
-                            return .handled
-                        }
-                        .onKeyPress(.downArrow) {
-                            moveMoreFocus(.down)
-                            return .handled
-                        }
-                        .onKeyPress(.escape) {
-                            closeMoreMenu(restoringFocus: true)
-                            return .handled
-                        }
-                        .onExitCommand { closeMoreMenu(restoringFocus: true) }
-                        .transition(.scale(scale: 0.16, anchor: .topTrailing).combined(with: .opacity))
-                        .frame(maxHeight: max(0, geometry.size.height - trigger.maxY - 10), alignment: .top)
-                        .padding(.top, trigger.maxY + 3)
-                        .padding(.trailing, max(6, geometry.size.width - trigger.maxX))
-                    }
-                }
-            }
-        }
+        .badge(softwareUpdate.availableUpdate.map { Text($0.displayVersion) })
+        .disabled(!softwareUpdate.isConfigured)
     }
 
     private var pinHelp: String {
@@ -472,68 +380,76 @@ struct WatchlistView: View {
     }
 
     private var actionButtons: some View {
-        HStack(spacing: 6) {
-            WatchlistActionGroup {
-                ClusterIcon(
-                    systemName: "macwindow",
-                    help: PulseLocalization.localizedString("main.openWindow"),
-                    springs: true,
-                    action: openMainWindow
-                )
-                ClusterIcon(systemName: "pin", help: pinHelp, isActive: isPinned, springs: true) {
-                    togglePinnedWindow()
-                }
-                .popover(isPresented: tourBinding(.pin), arrowEdge: .bottom) {
-                    tourBubble(.pin)
-                }
-            }
-            WatchlistActionGroup {
-                ClusterIcon(
-                    systemName: "magnifyingglass",
-                    help: PulseLocalization.localizedString("action.search"),
-                    isActive: searchSession.isActive,
-                    springs: true
-                ) {
-                    toggleSearch()
-                }
-                .disabled(isReordering)
-                .opacity(isReordering ? 0.45 : 1)
-                .popover(isPresented: tourBinding(.search), arrowEdge: .bottom) {
-                    tourBubble(.search)
-                }
-                ClusterMenu(
-                    systemName: "square.and.arrow.up",
-                    help: PulseLocalization.localizedString("action.share")
-                ) {
-                    shareMenuContent
-                }
-                .disabled(appState.sharedWatchlist.items.isEmpty)
-                .opacity(appState.sharedWatchlist.items.isEmpty ? 0.45 : 1)
-                moreControl
-            }
+        HStack(spacing: 7) {
+            actionGroup { windowAndPinButtons }
+            actionGroup { searchAndMenuButtons }
         }
         .frame(height: 26)
     }
 
-    @ViewBuilder private var moreControl: some View {
-        let help = PulseLocalization.localizedString("action.more")
-        let hasUpdate = softwareUpdate.availableUpdate != nil
-        if usesExpandingMoreMenu {
-            ClusterIcon(systemName: "ellipsis.circle", help: help, isActive: showsMoreMenu,
-                        springs: true, badge: hasUpdate) {
-                if showsMoreMenu {
-                    closeMoreMenu(restoringFocus: true)
-                } else {
-                    hostWindow?.makeKey()
-                    withAnimation(.spring(duration: 0.32, bounce: 0.10)) { showsMoreMenu = true }
-                }
-            }
-            .focused($moreButtonFocused)
-            .anchorPreference(key: WatchlistMoreAnchor.self, value: .bounds) { $0 }
-        } else {
-            ClusterMenu(systemName: "ellipsis.circle", help: help, badge: hasUpdate) {
-                moreMenuContent
-            }
+    private func actionGroup<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        HStack(spacing: 1, content: content)
+            .padding(.horizontal, 3)
+            .padding(.vertical, 2)
+            .background { WatchlistPopoverGlass(style: .toolbar) }
+    }
+
+    @ViewBuilder private var windowAndPinButtons: some View {
+        ClusterIcon(
+            systemName: "macwindow",
+            help: PulseLocalization.localizedString("main.openWindow"),
+            springs: true
+        ) {
+            openWindow(id: MainWindow.id)
+            MainWindow.activate()
+        }
+        // The glyph names what the control governs; whether it is lit says if the window
+        // is up. A `pin.slash` for the on-state would read as "off" — a slash means muted
+        // or disabled everywhere else — and would clash with the search toggle beside it,
+        // which already states its state rather than its action.
+        ClusterIcon(
+            systemName: "pin",
+            help: pinHelp,
+            isActive: isPinned,
+            springs: true
+        ) {
+            togglePinnedWindow()
+        }
+        .popover(isPresented: tourBinding(.pin), arrowEdge: .bottom) {
+            tourBubble(.pin)
+        }
+    }
+
+    @ViewBuilder private var searchAndMenuButtons: some View {
+        ClusterIcon(
+            systemName: "magnifyingglass",
+            help: PulseLocalization.localizedString("action.search"),
+            isActive: searchSession.isActive,
+            springs: true
+        ) {
+            toggleSearch()
+        }
+        .disabled(isReordering)
+        .opacity(isReordering ? 0.45 : 1)
+        // The tour teaches the magnifier, not the empty state's one-time button:
+        // this is where search still lives after the first symbol.
+        .popover(isPresented: tourBinding(.search), arrowEdge: .bottom) {
+            tourBubble(.search)
+        }
+        ClusterMenu(
+            systemName: "square.and.arrow.up",
+            help: PulseLocalization.localizedString("action.share")
+        ) {
+            shareMenuContent
+        }
+        .disabled(appState.sharedWatchlist.items.isEmpty)
+        .opacity(appState.sharedWatchlist.items.isEmpty ? 0.45 : 1)
+        ClusterMenu(
+            systemName: "ellipsis.circle",
+            help: PulseLocalization.localizedString("action.more"),
+            badge: softwareUpdate.availableUpdate != nil
+        ) {
+            moreMenuContent
         }
     }
 
@@ -1059,6 +975,11 @@ struct WatchlistView: View {
                 planEntryChip
             }
         }
+        .overlay(alignment: .top) {
+            if host == .menuBar && !searchSession.isActive {
+                Rectangle().fill(.separator.opacity(0.55)).frame(height: 0.5).allowsHitTesting(false)
+            }
+        }
     }
 
     /// The trade-plan overview lives here rather than in the header's action
@@ -1572,6 +1493,14 @@ struct WatchlistView: View {
                     ) {
                         route = .detail(item.symbol, usScope: session?.scope == .overnight ? .overnight : nil)
                     }
+                    .overlay(alignment: .bottom) {
+                        if host == .menuBar && !isReordering {
+                            Rectangle().fill(.separator.opacity(0.5))
+                                .frame(height: 0.5)
+                                .padding(.horizontal, 8)
+                                .allowsHitTesting(false)
+                        }
+                    }
                     // The detail stop anchors on the first row: one bubble, not one per row.
                     .popover(
                         isPresented: item.symbol == items.first?.symbol
@@ -1903,69 +1832,6 @@ struct IconButton: View {
     }
 }
 
-private enum WatchlistMoreItem: CaseIterable {
-    case openWindow, display, sort, website, github, feedback, updates, settings, quit
-
-    var hasDivider: Bool {
-        switch self {
-        case .display, .sort, .website, .updates, .quit: true
-        case .openWindow, .github, .feedback, .settings: false
-        }
-    }
-}
-
-private struct WatchlistMoreAnchor: PreferenceKey {
-    static var defaultValue: Anchor<CGRect>? { nil }
-
-    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
-        value = nextValue() ?? value
-    }
-}
-
-private struct WatchlistMenuRowStyle: ButtonStyle {
-    @Environment(\.isEnabled) private var isEnabled
-    @State private var hovering = false
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .frame(maxWidth: .infinity, minHeight: 21, alignment: .leading)
-            .padding(.horizontal, 8)
-            .background {
-                if isEnabled && (hovering || configuration.isPressed) {
-                    RoundedRectangle(cornerRadius: 5).fill(Color.primary.opacity(0.08))
-                }
-            }
-            .opacity(isEnabled ? 1 : 0.48)
-            .contentShape(Rectangle())
-            .onHover { hovering = $0 }
-    }
-}
-
-private struct WatchlistActionGroup<Content: View>: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @State private var hovering = false
-    @ViewBuilder var content: Content
-
-    var body: some View {
-        surface
-            .scaleEffect(hovering && !reduceMotion ? 1.035 : 1)
-            .animation(reduceMotion ? nil : .spring(duration: 0.24, bounce: 0.18), value: hovering)
-            .onHover { hovering = $0 }
-    }
-
-    @ViewBuilder private var surface: some View {
-        let buttons = HStack(spacing: 1) { content }
-            .padding(.horizontal, 3)
-            .padding(.vertical, 2)
-        if #available(macOS 26, *), !reduceTransparency {
-            buttons.glassEffect(.regular, in: .capsule)
-        } else {
-            buttons.background(Color.primary.opacity(0.06), in: Capsule())
-        }
-    }
-}
-
 /// Menu variant of `ClusterIcon`: same compact chrome look, but opens a menu instead of firing an action.
 struct ClusterMenu<Content: View>: View {
     let systemName: String
@@ -2020,7 +1886,6 @@ struct ClusterIcon: View {
     let help: String
     var isActive: Bool = false
     var springs = false
-    var badge = false
     let action: () -> Void
     @State private var hovering = false
 
@@ -2035,14 +1900,6 @@ struct ClusterIcon: View {
                         .fill(isActive ? Color.accentColor.opacity(0.12)
                               : (hovering ? Color.primary.opacity(0.08) : .clear))
                 )
-                .overlay(alignment: .topTrailing) {
-                    if badge {
-                        Circle()
-                            .fill(Color(nsColor: .systemRed))
-                            .frame(width: 6, height: 6)
-                            .padding(3)
-                    }
-                }
         }
         .buttonStyle(PressableButtonStyle(springs: springs))
         .onHover { hovering = $0 }
@@ -2295,6 +2152,7 @@ struct USWatchlistSession {
 struct WatchRow: View {
     @Environment(AppState.self) private var appState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.pulseHost) private var host
     let item: WatchItem
     let titleColumnWidth: CGFloat
     let metricColumnWidth: CGFloat
@@ -2504,7 +2362,7 @@ struct WatchRow: View {
     private var titleLabel: some View {
         HStack(spacing: 3) {
             let label = Text(item.resolvedDisplayName)
-                .font(.system(size: 12.5, weight: .medium))
+                .font(.system(size: 12.5, weight: host == .menuBar ? .semibold : .medium))
                 .lineLimit(1)
                 .truncationMode(.tail)
 

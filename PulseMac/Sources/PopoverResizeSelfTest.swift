@@ -20,9 +20,63 @@ enum PopoverResizeSelfTest {
             checkNativeRoot(appState, scheme: scheme)
         }
         expect(appState.watchlist.syncSnapshot() == baseline, "resizing must not change any holdings, plans or accounts")
+        checkWatchlistChrome()
         for failure in failures { print("PULSE_POPOVER_RESIZE_SELFTEST failure: \(failure)") }
         print("PULSE_POPOVER_RESIZE_SELFTEST \(failures.isEmpty ? "passed" : "failed")")
         return failures.isEmpty
+    }
+
+    private static func checkWatchlistChrome() {
+        let state = AppState()
+        guard let first = state.sharedWatchlist.selectedGroupID,
+              state.sharedWatchlist.renameGroup(first, to: "持仓"),
+              let second = state.sharedWatchlist.createGroup(named: "指数") else {
+            expect(false, "offline watchlist groups must be available")
+            return
+        }
+        for name in ["跟踪", "美股", "行业", "ETF"] {
+            _ = state.sharedWatchlist.createGroup(named: name)
+        }
+        let symbol = SymbolID(market: .sh, code: "588170")
+        state.sharedWatchlist.add(.init(symbol: symbol, name: "分组点击测试 ETF", type: .etf), to: second)
+        state.sharedWatchlist.selectGroup(first)
+        var search = SearchSession()
+        var route = PopoverRoute.list
+        let root = AnyView(WatchlistView(
+            route: Binding(get: { route }, set: { route = $0 }),
+            searchSession: Binding(get: { search }, set: { search = $0 })
+        )
+        .environment(state)
+        .environment(\.pulseHost, .menuBar)
+        .environment(\.colorScheme, .light))
+        let (window, hosting) = host(root, scheme: .light, height: 380, width: 340)
+        defer { window.orderOut(nil) }
+        settle(hosting)
+        capture(hosting, name: "watchlist-chrome-light.png")
+
+        func click(_ x: CGFloat, _ y: CGFloat) {
+            let local = NSPoint(x: x, y: hosting.isFlipped ? y : hosting.bounds.height - y)
+            let position = hosting.convert(local, to: nil)
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                guard let event = NSEvent.mouseEvent(with: type, location: position, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0) else {
+                    expect(false, "watchlist mouse event must be constructed")
+                    return
+                }
+                window.sendEvent(event)
+            }
+            settle(hosting)
+        }
+
+        click(263, 23)
+        expect(search.isActive, "Search must respond to a click through the glass toolbar")
+        click(263, 23)
+        expect(!search.isActive, "Search must close when its toolbar button is clicked again")
+        click(78, 55)
+        expect(state.sharedWatchlist.selectedGroupID == second, "A group must respond to a click next to the lens")
+        click(53, 92)
+        expect(route == .detail(symbol), "A watchlist row must still open the instrument after changing groups")
     }
 
     private static func checkSizing() {
@@ -186,6 +240,11 @@ enum PopoverResizeSelfTest {
         let root = AnyView(PopoverRootView(initialRoute: .planList)
             .environment(state).environment(\.pulseHost, host).environment(\.colorScheme, scheme)
             .background(Color(nsColor: .windowBackgroundColor)))
+        return Self.host(root, scheme: scheme, height: height, width: width)
+    }
+
+    private static func host(_ root: AnyView, scheme: ColorScheme, height: CGFloat,
+                             width: CGFloat) -> (NSPanel, NSHostingView<AnyView>) {
         let hosting = NSHostingView(rootView: root)
         hosting.sizingOptions = [.intrinsicContentSize]
         hosting.autoresizingMask = [.width, .height]

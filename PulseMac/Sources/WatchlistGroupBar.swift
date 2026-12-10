@@ -129,7 +129,7 @@ struct WatchlistGroupBar: View {
                     }
                 }
                 .padding(.horizontal, 1)
-                .overlayPreferenceValue(GroupTabBounds.self) { bounds in
+                .backgroundPreferenceValue(GroupTabBounds.self) { bounds in
                     GeometryReader { geometry in
                         if let lensGroupID, let anchor = bounds[lensGroupID] {
                             GroupSelectionLens(target: geometry[anchor])
@@ -287,10 +287,8 @@ private struct GroupTabBounds: PreferenceKey {
     }
 }
 
-/// The lens sits above the labels while it slides so the glass can refract them.
+/// Animate the capsule's width as well as its position for differently sized groups.
 private struct GroupSelectionLens: View, @MainActor Animatable {
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-
     let target: CGRect
     var centerX: CGFloat
     var width: CGFloat
@@ -310,21 +308,9 @@ private struct GroupSelectionLens: View, @MainActor Animatable {
         let distance = abs(centerX - target.midX) + abs(width - target.width)
         let swell = min(distance / 38, 1)
 
-        Group {
-            if #available(macOS 26, *), distance > 0.7, !reduceTransparency {
-                Color.clear
-                    .frame(width: max(0, width * (1 + 0.09 * swell)), height: target.height + 2 * swell)
-                    .glassEffect(.clear, in: .capsule)
-            } else {
-                Capsule()
-                    .fill(Color.accentColor.opacity(reduceTransparency ? 0.20 : 0.13))
-                    .overlay {
-                        Capsule().strokeBorder(Color.accentColor.opacity(0.21), lineWidth: 0.5)
-                    }
-                    .frame(width: max(0, width), height: target.height)
-            }
-        }
-        .position(x: centerX, y: target.midY)
+        WatchlistPopoverGlass(style: .selection)
+            .frame(width: max(0, width * (1 + 0.09 * swell)), height: target.height + 2 * swell)
+            .position(x: centerX, y: target.midY)
     }
 }
 
@@ -349,6 +335,7 @@ private struct WatchlistGroupDropDelegate: DropDelegate {
 }
 
 private struct WatchlistGroupTab: View {
+    @Environment(\.colorScheme) private var colorScheme
     let name: String
     let isSelected: Bool
     let usesGlass: Bool
@@ -376,7 +363,7 @@ private struct WatchlistGroupTab: View {
         } label: {
             Text(name)
                 .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
-                .foregroundStyle(isSelected ? Color.accentColor : (hovering ? .primary : .secondary))
+                .foregroundStyle(foreground)
                 .lineLimit(1)
                 .padding(.horizontal, 9)
                 .frame(height: 22)
@@ -393,6 +380,14 @@ private struct WatchlistGroupTab: View {
         .buttonStyle(.pressable)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .onHover { hovering = $0 }
+    }
+
+    private var foreground: Color {
+        if isSelected && usesGlass {
+            return colorScheme == .dark ? .white : Color(red: 0.04, green: 0.21, blue: 0.49)
+        }
+        if isSelected { return .accentColor }
+        return hovering ? .primary : .secondary
     }
 
     private var isPointerInitiated: Bool {
