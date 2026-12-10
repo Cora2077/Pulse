@@ -10,6 +10,7 @@ struct WatchlistGroupBar: View {
 
     let isDisabled: Bool
     var showsSelection = true
+    var usesGlass = false
     let onSelect: (UUID) -> Void
 
     @State private var isCreating = false
@@ -20,7 +21,12 @@ struct WatchlistGroupBar: View {
     @State private var visibleGroupIDs: Set<UUID> = []
     @State private var shouldAnimateNextSelectionScroll = false
     @State private var barHovering = false
+    @State private var lensGroupID: UUID?
     @FocusState private var nameFieldFocused: Bool
+
+    private var selectedGroupID: UUID? {
+        showsSelection ? appState.sharedWatchlist.selectedGroupID : nil
+    }
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -33,7 +39,8 @@ struct WatchlistGroupBar: View {
                         } else {
                             WatchlistGroupTab(
                                 name: group.name,
-                                isSelected: showsSelection && appState.sharedWatchlist.selectedGroupID == group.id,
+                                isSelected: selectedGroupID == group.id,
+                                usesGlass: usesGlass,
                                 shortcutNumber: index < 9 ? index + 1 : nil
                             ) { pointerInitiated in
                                 shouldAnimateNextSelectionScroll =
@@ -44,6 +51,9 @@ struct WatchlistGroupBar: View {
                                 onSelect(group.id)
                             }
                             .id(group.id)
+                            .anchorPreference(key: GroupTabBounds.self, value: .bounds) {
+                                usesGlass ? [group.id: $0] : [:]
+                            }
                             .onScrollVisibilityChangeCompat(threshold: 0.9) { isVisible in
                                 if isVisible {
                                     visibleGroupIDs.insert(group.id)
@@ -119,8 +129,22 @@ struct WatchlistGroupBar: View {
                     }
                 }
                 .padding(.horizontal, 1)
+                .overlayPreferenceValue(GroupTabBounds.self) { bounds in
+                    GeometryReader { geometry in
+                        if let lensGroupID, let anchor = bounds[lensGroupID] {
+                            GroupSelectionLens(target: geometry[anchor])
+                        }
+                    }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                }
             }
             .scrollIndicators(.hidden)
+            .background {
+                if usesGlass {
+                    Capsule().fill(Color.primary.opacity(0.045))
+                }
+            }
             .onHover { barHovering = $0 }
             .onAppear { scrollToSelectedGroup(using: proxy) }
             .onChange(of: appState.sharedWatchlist.selectedGroupID) { _, _ in
@@ -130,6 +154,16 @@ struct WatchlistGroupBar: View {
         .disabled(isDisabled)
         .opacity(isDisabled ? 0.45 : 1)
         .frame(height: 24)
+        .onChange(of: selectedGroupID, initial: true) { oldID, newID in
+            guard usesGlass else { return }
+            let canSlide = !reduceMotion && oldID != newID
+                && oldID.map(visibleGroupIDs.contains) == true
+                && newID.map(visibleGroupIDs.contains) == true
+            // The store changes groups with animations disabled to keep the rows still.
+            withAnimation(canSlide ? .spring(duration: 0.32, bounce: 0.15) : nil) {
+                lensGroupID = newID
+            }
+        }
     }
 
     private var nameField: some View {
@@ -245,6 +279,55 @@ struct WatchlistGroupBar: View {
     }
 }
 
+private struct GroupTabBounds: PreferenceKey {
+    static let defaultValue: [UUID: Anchor<CGRect>] = [:]
+
+    static func reduce(value: inout [UUID: Anchor<CGRect>], nextValue: () -> [UUID: Anchor<CGRect>]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+/// The lens sits above the labels while it slides so the glass can refract them.
+private struct GroupSelectionLens: View, @MainActor Animatable {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    let target: CGRect
+    var centerX: CGFloat
+    var width: CGFloat
+
+    init(target: CGRect) {
+        self.target = target
+        centerX = target.midX
+        width = target.width
+    }
+
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(centerX, width) }
+        set { (centerX, width) = (newValue.first, newValue.second) }
+    }
+
+    var body: some View {
+        let distance = abs(centerX - target.midX) + abs(width - target.width)
+        let swell = min(distance / 38, 1)
+
+        Group {
+            if #available(macOS 26, *), distance > 0.7, !reduceTransparency {
+                Color.clear
+                    .frame(width: max(0, width * (1 + 0.09 * swell)), height: target.height + 2 * swell)
+                    .glassEffect(.clear, in: .capsule)
+            } else {
+                Capsule()
+                    .fill(Color.accentColor.opacity(reduceTransparency ? 0.20 : 0.13))
+                    .overlay {
+                        Capsule().strokeBorder(Color.accentColor.opacity(0.21), lineWidth: 0.5)
+                    }
+                    .frame(width: max(0, width), height: target.height)
+            }
+        }
+        .position(x: centerX, y: target.midY)
+    }
+}
+
 private struct WatchlistGroupDropDelegate: DropDelegate {
     let destinationID: UUID
     @Binding var draggingGroupID: UUID?
@@ -268,6 +351,7 @@ private struct WatchlistGroupDropDelegate: DropDelegate {
 private struct WatchlistGroupTab: View {
     let name: String
     let isSelected: Bool
+    let usesGlass: Bool
     let shortcutNumber: Int?
     let action: (_ pointerInitiated: Bool) -> Void
     @State private var hovering = false
@@ -299,14 +383,15 @@ private struct WatchlistGroupTab: View {
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .fill(
-                            isSelected
+                            isSelected && !usesGlass
                                 ? Color.accentColor.opacity(0.13)
-                                : (hovering ? Color.primary.opacity(0.06) : .clear)
+                                : (hovering && (!usesGlass || !isSelected) ? Color.primary.opacity(0.06) : .clear)
                         )
                 )
                 .contentShape(Rectangle())
         }
         .buttonStyle(.pressable)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .onHover { hovering = $0 }
     }
 

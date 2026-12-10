@@ -5,12 +5,16 @@ import SwiftUI
 /// Feedback lands on mouse-down (isPressed), not on release.
 struct PressableButtonStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var springs = false
 
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.96 : 1)
+        let compresses = configuration.isPressed && !reduceMotion
+        return configuration.label
+            .scaleEffect(x: compresses ? (springs ? 1.08 : 0.96) : 1,
+                         y: compresses ? (springs ? 0.90 : 0.96) : 1)
             .opacity(configuration.isPressed ? 0.8 : 1)
-            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
+            .animation(springs && !reduceMotion ? .spring(duration: 0.25, bounce: 0.30) : .easeOut(duration: 0.14),
+                       value: configuration.isPressed)
     }
 }
 
