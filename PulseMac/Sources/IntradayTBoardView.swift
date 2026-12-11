@@ -28,12 +28,25 @@ private extension IntradayTDirection {
     var comparison: String { self == .reverse ? "≤ " : "≥ " }
 }
 
+private extension IntradayTGrouping {
+    var label: String {
+        switch self {
+        case .none: tCopy("不分组", "No grouping")
+        case .direction: tCopy("按方向", "By direction")
+        case .date: tCopy("按日期", "By date")
+        case .dateDirection: tCopy("日期 → 方向", "Date → Direction")
+        }
+    }
+}
+
 struct IntradayTBoardView: View {
     @Environment(AppState.self) private var appState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var route: PopoverRoute
     @State private var rowBounds: [UUID: CGRect] = [:]
     @State private var orderError: String?
+    @State private var collapsedGroups: Set<CollapseKey> = []
+    @State private var pendingReveal: UUID?
     @GestureState private var dragging: RowDrag?
 
     private struct RowDrag {
@@ -63,6 +76,11 @@ struct IntradayTBoardView: View {
         let closed = rows.filter(\.isCompleted)
         let visible = board.showsCompleted ? closed : open
         let picked = visible.filter { board.pickedIDs.contains($0.id) }
+        let grouping = board.grouping(forCompleted: board.showsCompleted)
+        let groups = Group.make(from: visible, by: grouping)
+        let layoutIDs = visible.map { row in
+            RowPlacement(id: row.id, group: row.groupKey(for: grouping))
+        }
         return VStack(spacing: 7) {
             accountLine
             totals(for: picked.isEmpty ? visible : picked, all: visible, pickedCount: picked.count)
@@ -74,26 +92,36 @@ struct IntradayTBoardView: View {
                 let pending = rows.reduce(0) { $0 + $1.snapshot.pendingFeeFillsToday }
                 if board.showsCompleted && pending > 0 {
                     Text(tCopy("\(pending) 笔费用待核", "\(pending) fees pending"))
-                        .font(.caption2).foregroundStyle(.secondary)
+                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.8)
                 } else if board.showsCompleted && !booked.isEmpty {
                     Text(tCopy("今日已入账 ", "Booked today ") + tMoney(booked.reduce(0, +)))
-                        .font(.caption2).monospacedDigit().foregroundStyle(.secondary)
+                        .font(.caption2).monospacedDigit().foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.8)
                 }
+                groupingMenu(grouping)
             }
             ScrollViewReader { reader in
-                rowsView(visible)
+                rowsView(visible, groups: groups, grouping: grouping, now: now)
                     .onChange(of: board.expandedID, initial: true) { _, id in
-                        if let id { reader.scrollTo(id) }
+                        reveal(id, in: visible, groupedBy: grouping, reader: reader)
                     }
                     .onChange(of: board.editingID, initial: true) { _, id in
-                        if let id { reader.scrollTo(id) }
+                        reveal(id, in: visible, groupedBy: grouping, reader: reader)
                     }
-                    .onChange(of: visible.map(\.id)) { previous, ids in
-                        let newIDs = Set(ids)
-                        if newIDs != Set(previous) {
-                            rowBounds = rowBounds.filter { newIDs.contains($0.key) }
-                            if let id = board.scrollTargetID, newIDs.contains(id) { reader.scrollTo(id) }
+                    .onChange(of: layoutIDs) { previous, placements in
+                        let oldIDs = Set(previous.map(\.id))
+                        let newIDs = Set(placements.map(\.id))
+                        rowBounds = rowBounds.filter { newIDs.contains($0.key) }
+                        if let id = board.editingID ?? board.expandedID,
+                           let placement = placements.first(where: { $0.id == id }), !previous.contains(placement) {
+                            reveal(id, in: visible, groupedBy: grouping, reader: reader)
+                        } else if let id = board.scrollTargetID, !oldIDs.contains(id), newIDs.contains(id) {
+                            reveal(id, in: visible, groupedBy: grouping, reader: reader)
                         }
+                    }
+                    .onChange(of: pendingReveal) { _, id in
+                        guard let id else { return }
+                        reader.scrollTo(id)
+                        pendingReveal = nil
                     }
                     .onChange(of: board.isAdding, initial: true) { _, adding in
                         if adding { reader.scrollTo("add-form", anchor: .bottom) }
@@ -106,8 +134,9 @@ struct IntradayTBoardView: View {
         .controlSize(.small)
     }
 
-    private func rowsView(_ visible: [Row]) -> some View {
-        let ids = visible.map(\.id)
+    private func rowsView(_ visible: [Row], groups: [Group], grouping: IntradayTGrouping, now: Date) -> some View {
+        let ids = grouping == .none ? visible.map(\.id) : []
+        let entries = listEntries(visible, groups: groups, grouping: grouping)
         return ScrollView {
             VStack(spacing: 0) {
                 if board.archiveIsUnreadable {
@@ -131,42 +160,24 @@ struct IntradayTBoardView: View {
                         .font(.caption).foregroundStyle(.secondary).padding(.vertical, 22)
                         .frame(maxWidth: .infinity)
                 }
-                ForEach(Array(visible.enumerated()), id: \.element.id) { index, row in
-                    VStack(alignment: .leading, spacing: 0) {
-                        line(row, index: index, ids: ids)
-                        if board.editingID == row.id {
-                            IntradayTEditForm(record: row.record, route: $route)
-                                .padding(.horizontal, 5).padding(.bottom, 9)
-                        } else if row.isCompleted || !row.snapshot.needsReview {
-                            IntradayTExitControls(record: row.record, snapshot: row.snapshot, route: $route) {
-                                beginEditing(row.id)
-                            }
-                                .padding(.leading, 29)
-                                .padding(.trailing, 7)
-                                .padding(.bottom, 10)
-                        } else {
-                            Button(tCopy("修改", "Edit")) { beginEditing(row.id) }
-                                .font(.caption2).buttonStyle(.link)
-                                .padding(.leading, 29).padding(.bottom, 10)
-                        }
-                        if board.expandedID == row.id {
-                            IntradayTRowEditor(record: row.record, snapshot: row.snapshot, route: $route)
-                                .padding(.horizontal, 5).padding(.bottom, 9)
-                        }
+                ForEach(entries) { entry in
+                    switch entry {
+                    case .group(let group):
+                        groupHeader(group, now: now)
+                    case .subgroup(_, let direction, let count):
+                        Text(direction.label + " · " + countLabel(count))
+                            .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.leading, 22).padding(.top, 6)
+                    case .row(let row, let index, let folded):
+                        // Keep an editing row's identity and draft through folds and regrouping.
+                        rowContent(row, index: index, ids: ids)
+                            .frame(height: folded ? 0 : nil)
+                            .opacity(folded ? 0 : 1)
+                            .allowsHitTesting(!folded)
+                            .accessibilityHidden(folded)
+                            .id(row.id)
                     }
-                    .background(board.pickedIDs.contains(row.id) ? Color.accentColor.opacity(0.055) : .clear,
-                                in: RoundedRectangle(cornerRadius: 6))
-                    .opacity(dragging?.source == row.id ? 0.55 : 1)
-                    .overlay(alignment: dragging?.afterTarget == true ? .bottom : .top) {
-                        if dragging?.target == row.id {
-                            Rectangle().fill(Color.accentColor).frame(height: 2).allowsHitTesting(false)
-                        }
-                    }
-                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(orderSpace)) } action: { bounds in
-                        rowBounds[row.id] = bounds
-                    }
-                    .id(row.id)
-                    Divider().padding(.horizontal, 4)
                 }
                 if board.isAdding {
                     IntradayTAddForm(account: account).id("add-form").padding(.top, 7)
@@ -177,7 +188,44 @@ struct IntradayTBoardView: View {
         .scrollIndicators(.hidden)
     }
 
-    private struct Row: Identifiable {
+    private func rowContent(_ row: Row, index: Int, ids: [UUID]) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
+                line(row, index: index, ids: ids)
+                if board.editingID == row.id {
+                    IntradayTEditForm(record: row.record, route: $route)
+                        .padding(.horizontal, 5).padding(.bottom, 9)
+                } else if row.isCompleted || !row.snapshot.needsReview {
+                    IntradayTExitControls(record: row.record, snapshot: row.snapshot, route: $route) {
+                        beginEditing(row.id)
+                    }
+                    .padding(.leading, 29).padding(.trailing, 7).padding(.bottom, 10)
+                } else {
+                    Button(tCopy("修改", "Edit")) { beginEditing(row.id) }
+                        .font(.caption2).buttonStyle(.link)
+                        .padding(.leading, 29).padding(.bottom, 10)
+                }
+                if board.expandedID == row.id {
+                    IntradayTRowEditor(record: row.record, snapshot: row.snapshot, route: $route)
+                        .padding(.horizontal, 5).padding(.bottom, 9)
+                }
+            }
+            .background(board.pickedIDs.contains(row.id) ? Color.accentColor.opacity(0.055) : .clear,
+                        in: RoundedRectangle(cornerRadius: 6))
+            .opacity(dragging?.source == row.id ? 0.55 : 1)
+            .overlay(alignment: dragging?.afterTarget == true ? .bottom : .top) {
+                if dragging?.target == row.id {
+                    Rectangle().fill(Color.accentColor).frame(height: 2).allowsHitTesting(false)
+                }
+            }
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(orderSpace)) } action: { bounds in
+                if !ids.isEmpty { rowBounds[row.id] = bounds }
+            }
+            Divider().padding(.horizontal, 4)
+        }
+    }
+
+    struct Row: Identifiable {
         var record: IntradayTRecord
         var snapshot: IntradayTSnapshot
         var id: UUID { record.id }
@@ -185,6 +233,210 @@ struct IntradayTBoardView: View {
         var isPaired: Bool { isCompleted && record.lockedPrice == nil }
         var gross: Decimal? { snapshot.displayedGross(for: record) }
         var net: Decimal? { snapshot.displayedNet(for: record) }
+
+        func groupKey(for grouping: IntradayTGrouping) -> GroupKey? {
+            switch grouping {
+            case .none: nil
+            case .direction: .direction(record.direction)
+            case .date, .dateDirection: .day(IntradayTBoardStore.marketCalendar.startOfDay(for: snapshot.firstDate))
+            }
+        }
+    }
+
+    enum GroupKey: Hashable {
+        case direction(IntradayTDirection)
+        case day(Date)
+    }
+
+    struct Group {
+        let key: GroupKey
+        let rows: [Row]
+
+        static func make(from rows: [Row], by grouping: IntradayTGrouping) -> [Group] {
+            guard grouping != .none else { return [] }
+            let buckets = Dictionary(grouping: rows) { $0.groupKey(for: grouping) }
+            let keys: [GroupKey] = if grouping == .direction {
+                IntradayTDirection.allCases.map(GroupKey.direction)
+            } else {
+                buckets.keys.compactMap { key -> Date? in
+                    if case .day(let day) = key { return day }
+                    return nil
+                }.sorted(by: >).map(GroupKey.day)
+            }
+            return keys.compactMap { key in
+                buckets[key].map { Group(key: key, rows: $0) }
+            }
+        }
+    }
+
+    private struct CollapseKey: Hashable {
+        let account: BrokerageAccountID
+        let completed: Bool
+        let group: GroupKey
+    }
+
+    private struct RowPlacement: Equatable {
+        let id: UUID
+        let group: GroupKey?
+    }
+
+    private enum ListEntry: Identifiable {
+        enum ID: Hashable {
+            case group(GroupKey)
+            case subgroup(Date, IntradayTDirection)
+            case row(UUID)
+        }
+
+        case group(Group)
+        case subgroup(Date, IntradayTDirection, Int)
+        case row(Row, index: Int = 0, folded: Bool = false)
+
+        var id: ID {
+            switch self {
+            case .group(let group): .group(group.key)
+            case .subgroup(let day, let direction, _): .subgroup(day, direction)
+            case .row(let row, _, _): .row(row.id)
+            }
+        }
+    }
+
+    private func listEntries(_ rows: [Row], groups: [Group], grouping: IntradayTGrouping) -> [ListEntry] {
+        if grouping == .none {
+            return rows.enumerated().map { .row($0.element, index: $0.offset) }
+        }
+        return groups.flatMap { group -> [ListEntry] in
+            let folded = collapsedGroups.contains(collapseKey(group.key))
+            var entries: [ListEntry] = [.group(group)]
+            if grouping == .dateDirection, case .day(let day) = group.key {
+                let directions = Dictionary(grouping: group.rows) { $0.record.direction }
+                for direction in IntradayTDirection.allCases {
+                    guard let members = directions[direction] else { continue }
+                    if !folded { entries.append(.subgroup(day, direction, members.count)) }
+                    entries += members.map { .row($0, folded: folded) }
+                }
+            } else {
+                entries += group.rows.map { .row($0, folded: folded) }
+            }
+            return entries
+        }
+    }
+
+    private func collapseKey(_ group: GroupKey) -> CollapseKey {
+        CollapseKey(account: account, completed: board.showsCompleted, group: group)
+    }
+
+    private func reveal(_ id: UUID?, in rows: [Row], groupedBy grouping: IntradayTGrouping, reader: ScrollViewProxy) {
+        guard let id, let row = rows.first(where: { $0.id == id }) else { return }
+        if let group = row.groupKey(for: grouping), collapsedGroups.remove(collapseKey(group)) != nil {
+            pendingReveal = id
+        } else {
+            reader.scrollTo(id)
+        }
+    }
+
+    private func groupingMenu(_ grouping: IntradayTGrouping) -> some View {
+        let completed = board.showsCompleted
+        let selection = Binding(
+            get: { board.grouping(forCompleted: completed) },
+            set: { board.setGrouping($0, forCompleted: completed) }
+        )
+        return Menu {
+            Picker(tCopy("分组", "Grouping"), selection: selection) {
+                ForEach(IntradayTGrouping.allCases, id: \.self) { mode in
+                    Text(mode.label).tag(mode)
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            Text(grouping == .none ? tCopy("分组", "Group") : grouping.label).font(.caption)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .accessibilityLabel(tCopy("分组方式", "Grouping"))
+        .accessibilityValue(grouping.label)
+        .accessibilityIdentifier("intraday-t-grouping")
+    }
+
+    private func groupTitle(_ key: GroupKey, now: Date) -> String {
+        switch key {
+        case .direction(let direction):
+            return direction == .forward ? tCopy("正 T · 先买后卖", "Buy then sell") : tCopy("倒 T · 先卖后买", "Sell then buy")
+        case .day(let day):
+            let calendar = IntradayTBoardStore.marketCalendar
+            var style = Date.FormatStyle(
+                locale: PulseLocalization.currentLocale, calendar: calendar, timeZone: calendar.timeZone
+            ).month().day()
+            if !calendar.isDate(day, equalTo: now, toGranularity: .year) { style = style.year() }
+            let date = day.formatted(style)
+            if calendar.isDate(day, inSameDayAs: now) { return tCopy("今天", "Today") + " · " + date }
+            if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
+               calendar.isDate(day, inSameDayAs: yesterday) { return tCopy("昨天", "Yesterday") + " · " + date }
+            return date
+        }
+    }
+
+    private func countLabel(_ count: Int) -> String {
+        tCopy("\(count) 笔", "\(count) records")
+    }
+
+    private func groupHeader(_ group: Group, now: Date) -> some View {
+        let key = collapseKey(group.key)
+        let folded = collapsedGroups.contains(key)
+        return Button {
+            if folded { collapsedGroups.remove(key) }
+            else { collapsedGroups.insert(key) }
+        } label: {
+            HStack(alignment: .top, spacing: 5) {
+                Image(systemName: folded ? "chevron.right" : "chevron.down")
+                    .font(.system(size: 8, weight: .semibold))
+                    .frame(width: 10, height: 14)
+                Text(groupTitle(group.key, now: now)).fontWeight(.semibold)
+                Text(countLabel(group.rows.count)).foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                groupAmounts(group.rows)
+            }
+            .font(.caption2)
+            .padding(.horizontal, 6).padding(.vertical, 5)
+            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 5))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.pressable)
+        .accessibilityValue(folded ? tCopy("已折叠", "Collapsed") : tCopy("已展开", "Expanded"))
+        .padding(.top, 4)
+    }
+
+    private func groupAmounts(_ rows: [Row]) -> some View {
+        let snapshots = rows.map(\.snapshot)
+        let paired = snapshots.filter { $0.pairedQuantity > 0 }
+        let locked = rows.filter { $0.record.lockedPrice != nil && $0.snapshot.openQuantity > 0 }.map(\.snapshot)
+        let pending = paired.filter(\.feesPending).count
+        let estimated = board.showsCompleted ? locked : snapshots
+        return VStack(alignment: .trailing, spacing: 2) {
+            if board.showsCompleted {
+                if !paired.isEmpty {
+                    groupAmount(pending > 0 ? tCopy("已核配对净额", "Verified paired net") : tCopy("已配对净额", "Paired net"),
+                                amounts: paired.compactMap(\.realizedNet))
+                }
+                if !locked.isEmpty {
+                    groupAmount(tCopy("锁定净额", "Locked net"), amounts: locked.compactMap(\.estimatedNet))
+                }
+                if pending > 0 {
+                    Text(tCopy("\(pending) 笔费用待核", "\(pending) fees pending")).foregroundStyle(.secondary)
+                }
+            } else {
+                groupAmount(tCopy("预估净额", "Estimated net"), amounts: snapshots.compactMap(\.estimatedNet))
+            }
+            if estimated.contains(where: { $0.usesReferenceFees && $0.estimatedNet != nil }) {
+                Text(tCopy("含参考费率", "Reference fees")).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func groupAmount(_ title: String, amounts: [Decimal]) -> some View {
+        let value = amounts.isEmpty ? nil : amounts.reduce(0, +)
+        let amount = Text(tMoney(value)).foregroundStyle(netColor(value)).monospacedDigit()
+        return Text("\(title) \(amount)").foregroundStyle(.secondary)
+            .multilineTextAlignment(.trailing)
     }
 
     private var accountLine: some View {
@@ -295,7 +547,10 @@ struct IntradayTBoardView: View {
     private func stage(_ label: String, completed: Bool) -> some View {
         let selected = board.showsCompleted == completed
         return Button {
-            if !selected { board.editingID = nil }
+            if !selected {
+                board.editingID = nil
+                board.scrollTargetID = nil
+            }
             board.showsCompleted = completed
         } label: {
             Text(label).font(.caption).padding(.horizontal, 6).padding(.vertical, 4)

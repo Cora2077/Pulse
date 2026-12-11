@@ -28,6 +28,7 @@ struct IntradayTRecord: Codable, Equatable, Identifiable {
 
 enum IntradayTLeg: Hashable { case first, second }
 enum IntradayTQuoteStatus { case unavailable, stale, reference, live }
+enum IntradayTGrouping: String, CaseIterable { case none, direction, date, dateDirection }
 
 struct IntradayTSnapshot {
     var firstPrice: Decimal
@@ -119,10 +120,14 @@ final class IntradayTBoardStore {
     }
 
     private static let key = "pulse.intradayTBoard.v1"
+    private static let openGroupingKey = "pulse.intradayTBoard.openGrouping"
+    private static let completedGroupingKey = "pulse.intradayTBoard.completedGrouping"
     private let defaults: UserDefaults
     private let watchlist: WatchlistStore
     private let shared: SharedWatchlist
     private var archive: Archive
+    private var openGrouping: IntradayTGrouping
+    private var completedGrouping: IntradayTGrouping
     let archiveIsUnreadable: Bool
     var isVisible = false
     var expandedID: UUID?
@@ -145,6 +150,8 @@ final class IntradayTBoardStore {
         self.defaults = defaults
         self.watchlist = watchlist
         self.shared = shared
+        openGrouping = defaults.string(forKey: Self.openGroupingKey).flatMap(IntradayTGrouping.init(rawValue:)) ?? .none
+        completedGrouping = defaults.string(forKey: Self.completedGroupingKey).flatMap(IntradayTGrouping.init(rawValue:)) ?? .none
         if let data = defaults.data(forKey: Self.key) {
             let decoded = try? JSONDecoder().decode(Archive.self, from: data)
             archive = decoded ?? Archive()
@@ -152,6 +159,20 @@ final class IntradayTBoardStore {
         } else {
             archive = Archive()
             archiveIsUnreadable = false
+        }
+    }
+
+    func grouping(forCompleted completed: Bool) -> IntradayTGrouping {
+        completed ? completedGrouping : openGrouping
+    }
+
+    func setGrouping(_ grouping: IntradayTGrouping, forCompleted completed: Bool) {
+        if completed {
+            completedGrouping = grouping
+            defaults.set(grouping.rawValue, forKey: Self.completedGroupingKey)
+        } else {
+            openGrouping = grouping
+            defaults.set(grouping.rawValue, forKey: Self.openGroupingKey)
         }
     }
 
@@ -489,11 +510,11 @@ final class IntradayTBoardStore {
         if next.records[index].lockedPrice == nil { showsCompleted = false }
     }
 
-    private static var marketCalendar: Calendar {
+    nonisolated static let marketCalendar: Calendar = {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = Market.sh.timeZone
         return calendar
-    }
+    }()
 
     private static func isSameOrLater(_ candidate: Date, than first: Date) -> Bool {
         // The ledger records trade days in China A-share market time; createdAt is data entry time.

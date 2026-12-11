@@ -175,6 +175,19 @@ enum IntradayTBoardSelfTest {
         let reopened = IntradayTBoardStore(defaults: defaults, watchlist: watchlist, shared: state.sharedWatchlist)
         try expect(reopened.records(for: account) == board.records(for: account), "persisted records")
         try expect(reopened.fees(for: account, kind: .etf) == estimatedFees, "persisted fees")
+        try expect(board.grouping(forCompleted: false) == .none && board.grouping(forCompleted: true) == .none,
+                   "existing archives start ungrouped")
+        board.setGrouping(.direction, forCompleted: false)
+        board.setGrouping(.date, forCompleted: true)
+        let restoredGrouping = IntradayTBoardStore(defaults: defaults, watchlist: watchlist, shared: state.sharedWatchlist)
+        try expect(restoredGrouping.grouping(forCompleted: false) == .direction
+                   && restoredGrouping.grouping(forCompleted: true) == .date,
+                   "open and completed grouping preferences persist independently")
+        board.setGrouping(.none, forCompleted: false)
+        try expect(board.grouping(forCompleted: true) == .date && board.records(for: account) == reopened.records(for: account),
+                   "changing grouping leaves the other tab, records and order untouched")
+        board.setGrouping(.none, forCompleted: true)
+        try verifyGroupOrder(using: record)
 
         let discovered = try require(MainWindowDemo.search("588007").first, "external ETF search result")
         try expect(!board.candidates(for: account).contains { $0.symbol == discovered.symbol }, "search fixture starts outside the watchlist")
@@ -216,7 +229,94 @@ enum IntradayTBoardSelfTest {
             try board.setEstimateLock(for: searchRow.id, price: 1.05)
             board.editingID = searchRow.id
             try render(state: state, scheme: .light, name: "t-board-edit.png")
+            try renderGrouping(state: state, symbol: etf)
         }
+    }
+
+    private static func verifyGroupOrder(using record: IntradayTRecord) throws {
+        let formatter = ISO8601DateFormatter()
+        let first = try require(formatter.date(from: "2026-11-30T15:59:00Z"), "before market midnight")
+        let nextDay = try require(formatter.date(from: "2026-11-30T16:01:00Z"), "after market midnight")
+        var reverse = record
+        reverse.direction = .reverse
+        var forward = record
+        forward.id = UUID()
+        forward.direction = .forward
+        var latest = forward
+        latest.id = UUID()
+        let rows: [IntradayTBoardView.Row] = [
+            .init(record: reverse, snapshot: .init(firstPrice: 10, firstDate: first, openQuantity: 100)),
+            .init(record: latest, snapshot: .init(firstPrice: 10, firstDate: nextDay, openQuantity: 100)),
+            .init(record: forward, snapshot: .init(firstPrice: 10, firstDate: first, openQuantity: 100))
+        ]
+        let dateGroups = IntradayTBoardView.Group.make(from: rows, by: .dateDirection)
+        try expect(dateGroups.map { $0.rows.map(\.id) } == [[latest.id], [reverse.id, forward.id]],
+                   "China trade dates are newest first and keep row order within the date")
+        let directionGroups = IntradayTBoardView.Group.make(from: rows, by: .direction)
+        try expect(directionGroups.map { $0.rows.map(\.id) } == [[latest.id, forward.id], [reverse.id]],
+                   "buy-first and sell-first groups retain the underlying manual order")
+    }
+
+    private static func renderGrouping(state: AppState, symbol: SymbolID) throws {
+        let board = state.intradayT
+        let watchlist = state.watchlist
+        let account = watchlist.activeBrokerageAccountID
+        let now = Date.now
+        let previous = now.addingTimeInterval(-86_400)
+        try board.add(account: account, symbol: symbol, direction: .forward, firstPrice: 1.01, quantity: 1000, date: now)
+        let paired = try require(board.scrollTargetID, "paired grouping fixture")
+        let buy = PositionTransaction(kind: .buy, price: 1.01, quantity: 1000, date: previous, fee: 5)
+        let sell = PositionTransaction(kind: .sell, price: 1.03, quantity: 1000, date: now, fee: nil)
+        for fill in [buy, sell] { watchlist.addTransaction(symbol, fill) }
+        let row = try require(board.records(for: account).first { $0.id == paired }, "grouping fixture record")
+        try board.link(buy.id, to: row, leg: .first)
+        try board.link(sell.id, to: row, leg: .second)
+        let linked = try require(board.records(for: account).first { $0.id == paired }, "linked grouping fixture")
+        let snapshot = board.snapshot(for: linked, quote: nil, now: now)
+        try expect(snapshot.firstDate == previous && snapshot.exitDate == now && snapshot.pendingFeeFillsToday == 1,
+                   "group starts on the actual first-leg day while today's booking uses the second leg")
+
+        try board.add(account: account, symbol: symbol, direction: .reverse, firstPrice: 1.03, quantity: 5000, date: previous)
+        let locked = try require(board.scrollTargetID, "locked grouping fixture")
+        try board.setEstimateLock(for: locked, price: 1.01)
+        board.editingID = nil
+        board.pickedIDs = []
+        board.setGrouping(.date, forCompleted: true)
+        try render(state: state, scheme: .light, name: "t-board-grouped-completed.png")
+
+        try board.add(account: account, symbol: symbol, direction: .reverse, firstPrice: 1.05, quantity: 1000, date: now)
+        try board.add(account: account, symbol: symbol, direction: .forward, firstPrice: 1.01, quantity: 1000, date: now)
+        let openTarget = try require(board.scrollTargetID, "open grouping fixture")
+        board.setGrouping(.dateDirection, forCompleted: false)
+        try render(state: state, scheme: .light, name: "t-board-grouped-open-light.png")
+        try render(state: state, scheme: .dark, name: "t-board-grouped-open-dark.png")
+        try render(state: state, scheme: .light, name: "t-board-grouped-return.png") { view in
+            try click(in: view, x: 100, y: 221)
+            try click(in: view, x: 27, y: 111)
+            let open = board.records(for: account).filter {
+                !board.snapshot(for: $0, quote: nil, now: now).isCompleted($0)
+            }
+            try expect(board.pickedIDs == Set(open.map(\.id)), "select all still includes collapsed rows")
+            try capture(view, name: "t-board-grouped-folded.png")
+            board.focusAfterFillEdit(openTarget, account: account)
+        }
+        board.editingID = nil
+        board.pickedIDs = []
+        board.setGrouping(.direction, forCompleted: false)
+        try render(state: state, scheme: .light, name: "t-board-grouped-direction.png")
+    }
+
+    private static func click(in view: NSView, x: CGFloat, y: CGFloat) throws {
+        let window = try require(view.window, "native fixture window")
+        let point = view.convert(NSPoint(x: x, y: view.isFlipped ? y : view.bounds.height - y), to: nil)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = try require(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0),
+                "native click")
+            window.sendEvent(event)
+        }
+        settle(view)
     }
 
     private static func verifyReordering(state: AppState, account: BrokerageAccountID, group: UUID, at date: Date) throws {
@@ -266,7 +366,8 @@ enum IntradayTBoardSelfTest {
         return value
     }
 
-    private static func render(state: AppState, scheme: ColorScheme, name: String) throws {
+    private static func render(state: AppState, scheme: ColorScheme, name: String,
+                               afterLayout: ((NSView) throws -> Void)? = nil) throws {
         let root = PopoverRootView()
             .environment(state)
             .environment(\.pulseHost, .menuBar)
@@ -283,8 +384,20 @@ enum IntradayTBoardSelfTest {
         window.setFrameOrigin(NSPoint(x: -20_000, y: -20_000))
         window.orderBack(nil)
         defer { window.orderOut(nil) }
-        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        settle(view)
+        if let afterLayout {
+            try afterLayout(view)
+            settle(view)
+        }
+        try capture(view, name: name)
+    }
+
+    private static func settle(_ view: NSView) {
+        RunLoop.current.run(until: .now.addingTimeInterval(0.1))
         view.layoutSubtreeIfNeeded()
+    }
+
+    private static func capture(_ view: NSView, name: String) throws {
         let bitmap = try require(view.bitmapImageRepForCachingDisplay(in: view.bounds), "native bitmap")
         view.cacheDisplay(in: view.bounds, to: bitmap)
         let png = try require(bitmap.representation(using: .png, properties: [:]), "native PNG")
