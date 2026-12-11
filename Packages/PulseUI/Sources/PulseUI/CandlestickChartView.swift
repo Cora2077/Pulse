@@ -4,6 +4,9 @@ import PulseCore
 #if canImport(AppKit)
 import AppKit
 #endif
+#if os(iOS)
+import UIKit
+#endif
 
 /// Candlestick chart (intraday/daily/weekly/monthly) with a volume strip at the bottom.
 /// The X axis uses indices rather than dates to avoid gaps from weekends/trading halts; axis labels map back to dates.
@@ -174,6 +177,10 @@ public struct CandlestickChartView: View {
             GeometryReader { geo in
                 ZStack(alignment: .topLeading) {
                     let plot = proxy.plotFrame.map { geo[$0] } ?? .zero
+                    let pricePane = ChartAnnotationMath.pricePane(
+                        plot: plot,
+                        reservingBottomFraction: bands.bottomReserved
+                    )
                     if let macdSeries, let macdScale, plot.width > 0, plot.height > 0 {
                         let macdHeight = plot.height * bands.macd
                         Chart {
@@ -197,13 +204,10 @@ public struct CandlestickChartView: View {
                                        xDomain: xDomain, palette: palette, period: period,
                                        market: market, tradeMarkers: tradeMarkers,
                                        currencyCode: currencyCode,
-                                       proxy: proxy, geo: geo,
+                                       proxy: proxy, plot: plot, pricePane: pricePane,
+                                       overlayWidth: geo.size.width,
                                        readoutTopInset: readoutTopInset)
                     if let annotations {
-                        let pricePane = ChartAnnotationMath.pricePane(
-                            plot: plot,
-                            reservingBottomFraction: bands.bottomReserved
-                        )
                         let scope = candleAnnotationScope(annotations.scope)
                         ChartAnnotationOverlay(
                             configuration: annotations,
@@ -265,7 +269,7 @@ public struct CandlestickChartView: View {
         .onChange(of: period) { _, _ in
             viewport.reset()
             viewport.cursorInside = false
-            viewport.hoveredIndex = nil
+            viewport.clearInspection()
             annotations?.controller.resetTransientState()
         }
         // A scope switch swaps the bars under the window without refetching: the old zoom
@@ -273,11 +277,11 @@ public struct CandlestickChartView: View {
         .onChange(of: usScope) { _, _ in
             viewport.reset()
             viewport.cursorInside = false
-            viewport.hoveredIndex = nil
+            viewport.clearInspection()
             annotations?.controller.resetTransientState()
         }
         .onChange(of: annotations?.scope) { _, _ in annotations?.controller.resetTransientState() }
-        .onChange(of: candles) { _, _ in viewport.hoveredIndex = nil }
+        .onChange(of: candles) { _, _ in viewport.clearInspection() }
         // The viewport's own copy of this rule, kept in step from the lifecycle
         // rather than written during body evaluation: the wheel decides whether
         // it may zoom without asking the chart, so the two must not drift.
@@ -286,7 +290,10 @@ public struct CandlestickChartView: View {
             viewport.startMonitoring()
         }
         .onChange(of: wheelZoomAllowed) { _, new in viewport.wheelZoomAllowed = new }
-        .onDisappear { viewport.stopMonitoring() }
+        .onDisappear {
+            viewport.stopMonitoring()
+            viewport.clearInspection()
+        }
     }
 
     /// Whether the scroll wheel may zoom this chart.
@@ -438,15 +445,7 @@ public struct CandlestickChartView: View {
             snappedAnchorAt: snappedAnchorAt,
             onHover: { point in
                 viewport.cursorInside = point != nil
-                guard let point, !visibleRange.isEmpty, plot.width > 0,
-                      plot.insetBy(dx: -2, dy: -4).contains(point) else {
-                    viewport.hoveredIndex = nil
-                    return
-                }
-                let rel = (point.x - plot.origin.x) / plot.width
-                let raw = Double(xDomain.lowerBound)
-                    + Double(rel) * Double(xDomain.upperBound - xDomain.lowerBound)
-                viewport.hoveredIndex = min(max(Int(raw.rounded()), visibleRange.lowerBound), visibleRange.upperBound - 1)
+                viewport.inspect(at: point, plot: plot, xDomain: xDomain, range: visibleRange)
             },
             yForPrice: yForPrice,
             shiftAnchor: shift,
@@ -806,9 +805,7 @@ private struct TradeMarkerPlacement: Identifiable {
 
 /// Window state plus the AppKit event plumbing behind wheel-zoom and scroll-pan.
 /// `visibleCount`/`rightOffset` are observed (the chart re-renders on zoom/pan);
-/// `hoveredIndex` is observed only by the crosshair overlays. Everything the event
-/// handlers need between renders (data count, plot width, cursor location) is
-/// intentionally unobserved.
+/// Only the inspection overlays observe the selected candle and pointer height.
 @MainActor
 @Observable
 public final class CandleChartViewport {
@@ -820,7 +817,8 @@ public final class CandleChartViewport {
     var visibleCount = CandleChartViewport.defaultVisibleCount
     /// Bars hidden to the right of the window; 0 = pinned to the latest bar.
     var rightOffset = 0
-    var hoveredIndex: Int?
+    private(set) var hoveredIndex: Int?
+    private(set) var hoveredY: CGFloat?
 
     @ObservationIgnored var dataCount = 0
     @ObservationIgnored var plotWidth: CGFloat = 300
@@ -830,6 +828,24 @@ public final class CandleChartViewport {
     @ObservationIgnored var lastDragWidth: CGFloat = 0
     @ObservationIgnored private var panRemainder: Double = 0
     @ObservationIgnored private var monitor: Any?
+
+    func inspect(at point: CGPoint?, plot: CGRect, xDomain: ClosedRange<Int>, range: Range<Int>) {
+        guard let point, !range.isEmpty, plot.width > 0, plot.height > 0,
+              plot.insetBy(dx: -2, dy: -4).contains(point) else {
+            clearInspection()
+            return
+        }
+        // ChartProxy truncates on an Int scale, so invert the linear scale and round.
+        let fraction = Double((point.x - plot.minX) / plot.width)
+        let index = Int((Double(xDomain.lowerBound) + fraction * Double(xDomain.upperBound - xDomain.lowerBound)).rounded())
+        hoveredIndex = min(max(index, range.lowerBound), range.upperBound - 1)
+        hoveredY = point.y
+    }
+
+    func clearInspection() {
+        hoveredIndex = nil
+        hoveredY = nil
+    }
 
     public func visibleRange(dataCount: Int) -> Range<Int> {
         guard dataCount > 0 else { return 0..<0 }
@@ -993,21 +1009,26 @@ private struct CandlePriceOverlay: View {
     let tradeMarkers: [CandleTradeMarker]
     let currencyCode: String?
     let proxy: ChartProxy
-    let geo: GeometryProxy
+    let plot: CGRect
+    let pricePane: CGRect
+    let overlayWidth: CGFloat
     /// Space to leave above the readout so it clears the indicator legend.
     var readoutTopInset: CGFloat = 0
 
     var body: some View {
-        let plot = proxy.plotFrame.map { geo[$0] } ?? .zero
         ZStack(alignment: .topLeading) {
             CandleHoverCatcher(viewport: viewport, range: range, xDomain: xDomain, plot: plot)
-            if let index = viewport.hoveredIndex, let candle = candles[safe: index],
-               let xPos = proxy.position(forX: index),
-               let yPos = proxy.position(forY: candle.close) {
-                let px = plot.origin.x + xPos
-                let py = plot.origin.y + min(max(yPos, 0), plot.height)
+            if let index = viewport.hoveredIndex, range.contains(index),
+               let candle = candles[safe: index], let xPos = proxy.position(forX: index) {
+                let px = plot.minX + xPos
+                let py = viewport.hoveredY.flatMap {
+                    (pricePane.minY...pricePane.maxY).contains($0) ? $0 : nil
+                }
                 ChartCrosshair.lines(px: px, py: py, in: plot)
-                priceTag(for: candle, py: py)
+                    .allowsHitTesting(false)
+                if let py, let price: Double = proxy.value(atY: py - plot.minY), price.isFinite {
+                    priceTag(price, y: py)
+                }
                 readout(
                     for: candle,
                     previous: candles[safe: index - 1],
@@ -1027,10 +1048,12 @@ private struct CandlePriceOverlay: View {
         }
     }
 
-    private func priceTag(for candle: Candle, py: CGFloat) -> some View {
-        let text = PriceFormatter.price(candle.close, market: market)
+    private func priceTag(_ price: Double, y: CGFloat) -> some View {
+        let text = price.formatted(.number.precision(.fractionLength(2)).grouping(.never))
         return CrosshairTag(text: text)
-            .position(x: geo.size.width - ChartCrosshair.tagWidth(text) / 2, y: py)
+            .accessibilityIdentifier("candlestick.crosshair.price")
+            .position(x: overlayWidth - ChartCrosshair.tagWidth(text) / 2, y: y)
+            .allowsHitTesting(false)
     }
 
     /// OHLC + volume readout, docked to the top corner away from the cursor.
@@ -1044,6 +1067,7 @@ private struct CandlePriceOverlay: View {
         return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
                 Text(readoutDateLabel(for: candle))
+                    .accessibilityIdentifier("candlestick.crosshair.date")
                     .foregroundStyle(.secondary)
                 Text(PriceFormatter.percent(changePercent))
                     .fontWeight(.semibold)
@@ -1223,54 +1247,83 @@ private enum CandleChartTimeFormatter {
     }
 }
 
-/// Transparent layer that tracks the cursor and feeds the shared hovered index.
+/// Transparent layer that feeds pointer and touch locations to the viewport.
 private struct CandleHoverCatcher: View {
     let viewport: CandleChartViewport
     let range: Range<Int>
     let xDomain: ClosedRange<Int>
     let plot: CGRect
 
-    var body: some View {
+    private var hoverSurface: some View {
         Rectangle()
             .fill(Color.clear)
             .contentShape(Rectangle())
             .onContinuousHover { phase in
                 switch phase {
-                case .active(let point):
-                    viewport.hoveredIndex = index(at: point)
-                case .ended:
-                    viewport.hoveredIndex = nil
+                case .active(let point): inspect(at: point)
+                case .ended: viewport.clearInspection()
                 }
             }
-            #if os(iOS)
-            .highPriorityGesture(
-                LongPressGesture(minimumDuration: 0.35)
-                    .sequenced(before: DragGesture(minimumDistance: 0))
-                    .onChanged { value in
-                        switch value {
-                        case .first(true): viewport.touchInspecting = true
-                        case .second(true, let drag):
-                            viewport.touchInspecting = true
-                            if let drag { viewport.hoveredIndex = index(at: drag.location) }
-                        default: break
-                        }
-                    }
-                    .onEnded { _ in viewport.touchInspecting = false }
-            )
-            .onTapGesture { viewport.hoveredIndex = nil }
-            #endif
     }
 
-    /// Invert the linear index scale by hand: `proxy.value(atX:)` on an Int scale truncates,
-    /// which would make the snap lag half a candle behind the cursor.
-    private func index(at point: CGPoint) -> Int? {
-        guard !range.isEmpty, plot.width > 0,
-              plot.insetBy(dx: -2, dy: -4).contains(point) else { return nil }
-        let rel = (point.x - plot.origin.x) / plot.width
-        let raw = Double(xDomain.lowerBound) + rel * Double(xDomain.upperBound - xDomain.lowerBound)
-        return min(max(Int(raw.rounded()), range.lowerBound), range.upperBound - 1)
+    var body: some View {
+        #if os(iOS)
+        if #available(iOS 18.0, *) {
+            hoverSurface
+                .gesture(CandleLongPress { point in
+                    viewport.touchInspecting = point != nil
+                    if let point { inspect(at: point) }
+                })
+                .onTapGesture { viewport.clearInspection() }
+        } else {
+            hoverSurface
+                .highPriorityGesture(
+                    LongPressGesture(minimumDuration: 0.35)
+                        .sequenced(before: DragGesture(minimumDistance: 0))
+                        .onChanged { value in
+                            switch value {
+                            case .first(true): viewport.touchInspecting = true
+                            case .second(true, let drag):
+                                viewport.touchInspecting = true
+                                if let drag { inspect(at: drag.location) }
+                            default: break
+                            }
+                        }
+                        .onEnded { _ in viewport.touchInspecting = false }
+                )
+                .onTapGesture { viewport.clearInspection() }
+        }
+        #else
+        hoverSurface
+        #endif
+    }
+
+    private func inspect(at point: CGPoint) {
+        viewport.inspect(at: point, plot: plot, xDomain: xDomain, range: range)
     }
 }
+
+#if os(iOS)
+/// UIKit supplies the touch position as soon as the hold is recognized.
+@available(iOS 18.0, *)
+private struct CandleLongPress: UIGestureRecognizerRepresentable {
+    let onLocation: (CGPoint?) -> Void
+
+    func makeUIGestureRecognizer(context: Context) -> UILongPressGestureRecognizer {
+        let recognizer = UILongPressGestureRecognizer()
+        recognizer.minimumPressDuration = 0.35
+        return recognizer
+    }
+
+    func handleUIGestureRecognizerAction(_ recognizer: UILongPressGestureRecognizer, context: Context) {
+        switch recognizer.state {
+        case .began, .changed: onLocation(context.converter.localLocation)
+        case .ended, .cancelled, .failed: onLocation(nil)
+        default: break
+        }
+    }
+}
+#endif
 
 private extension Array {
     subscript(safe index: Int) -> Element? {
