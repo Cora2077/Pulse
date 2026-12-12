@@ -33,8 +33,8 @@ private extension IntradayTGrouping {
         switch self {
         case .none: tCopy("不分组", "No grouping")
         case .direction: tCopy("按方向", "By direction")
-        case .date: tCopy("按日期", "By date")
-        case .dateDirection: tCopy("日期 → 方向", "Date → Direction")
+        case .date: tCopy("按首笔日", "Entry date")
+        case .dateDirection: tCopy("首笔日 → 方向", "Entry date → Direction")
         }
     }
 }
@@ -88,16 +88,20 @@ struct IntradayTBoardView: View {
                 stage(tCopy("进行中", "Open") + " \(open.count)", completed: false)
                 stage(tCopy("已完成", "Closed") + " \(closed.count)", completed: true)
                 Spacer()
-                let booked = rows.compactMap { $0.snapshot.realizedTodayNet }
-                let pending = rows.reduce(0) { $0 + $1.snapshot.pendingFeeFillsToday }
-                if board.showsCompleted && pending > 0 {
-                    Text(tCopy("\(pending) 笔费用待核", "\(pending) fees pending"))
-                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.8)
-                } else if board.showsCompleted && !booked.isEmpty {
-                    Text(tCopy("今日已入账 ", "Booked today ") + tMoney(booked.reduce(0, +)))
-                        .font(.caption2).monospacedDigit().foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.8)
-                }
                 groupingMenu(grouping)
+            }
+            let booked = rows.compactMap { $0.snapshot.realizedTodayNet }
+            let pending = rows.reduce(0) { $0 + $1.snapshot.pendingFeeFillsToday }
+            if !booked.isEmpty || pending > 0 {
+                HStack(spacing: 4) {
+                    Text(tCopy("账户今日配对净额", "Account paired today"))
+                    Spacer()
+                    if pending > 0 {
+                        Text(tCopy("\(pending) 笔费用待核", "\(pending) fees pending")).foregroundStyle(.orange)
+                    } else {
+                        Text(tMoney(booked.reduce(0, +))).monospacedDigit()
+                    }
+                }.font(.caption2).foregroundStyle(.secondary)
             }
             ScrollViewReader { reader in
                 rowsView(visible, groups: groups, grouping: grouping, now: now)
@@ -230,7 +234,6 @@ struct IntradayTBoardView: View {
         var snapshot: IntradayTSnapshot
         var id: UUID { record.id }
         var isCompleted: Bool { snapshot.isCompleted(record) }
-        var isPaired: Bool { isCompleted && record.lockedPrice == nil }
         var gross: Decimal? { snapshot.displayedGross(for: record) }
         var net: Decimal? { snapshot.displayedNet(for: record) }
 
@@ -405,28 +408,39 @@ struct IntradayTBoardView: View {
         .padding(.top, 4)
     }
 
+    // A partially filled row can contribute to both columns. Its combined
+    // display value must never be added to either total.
+    struct Amounts {
+        let paired: [IntradayTSnapshot]
+        let estimates: [IntradayTSnapshot]
+        let pending: Int
+        let referenceFees: Bool
+        init(_ rows: [Row]) {
+            let snapshots = rows.map(\.snapshot)
+            paired = snapshots.filter { $0.pairedQuantity > 0 && !$0.needsReview }
+            estimates = snapshots.filter { $0.openQuantity > 0 && $0.estimatedGross != nil }
+            pending = paired.filter(\.feesPending).count
+            referenceFees = estimates.contains { $0.usesReferenceFees && $0.estimatedNet != nil }
+        }
+        var verified: [Decimal] { paired.filter { !$0.feesPending }.compactMap(\.realizedNet) }
+        var estimated: [Decimal] { estimates.compactMap(\.estimatedNet) }
+    }
+
     private func groupAmounts(_ rows: [Row]) -> some View {
-        let snapshots = rows.map(\.snapshot)
-        let paired = snapshots.filter { $0.pairedQuantity > 0 }
-        let locked = rows.filter { $0.record.lockedPrice != nil && $0.snapshot.openQuantity > 0 }.map(\.snapshot)
-        let pending = paired.filter(\.feesPending).count
-        let estimated = board.showsCompleted ? locked : snapshots
+        let amounts = Amounts(rows)
         return VStack(alignment: .trailing, spacing: 2) {
-            if board.showsCompleted {
-                if !paired.isEmpty {
-                    groupAmount(pending > 0 ? tCopy("已核配对净额", "Verified paired net") : tCopy("已配对净额", "Paired net"),
-                                amounts: paired.compactMap(\.realizedNet))
-                }
-                if !locked.isEmpty {
-                    groupAmount(tCopy("锁定净额", "Locked net"), amounts: locked.compactMap(\.estimatedNet))
-                }
-                if pending > 0 {
-                    Text(tCopy("\(pending) 笔费用待核", "\(pending) fees pending")).foregroundStyle(.secondary)
-                }
-            } else {
-                groupAmount(tCopy("预估净额", "Estimated net"), amounts: snapshots.compactMap(\.estimatedNet))
+            if board.showsCompleted && !amounts.paired.isEmpty {
+                groupAmount(amounts.pending > 0 ? tCopy("已核配对净额", "Verified paired net") : tCopy("已配对净额", "Paired net"),
+                            amounts: amounts.verified)
             }
-            if estimated.contains(where: { $0.usesReferenceFees && $0.estimatedNet != nil }) {
+            if !board.showsCompleted || !amounts.estimates.isEmpty {
+                groupAmount(board.showsCompleted ? tCopy("锁价预估净额", "Locked est. net") : tCopy("预估净额", "Estimated net"),
+                            amounts: amounts.estimated)
+            }
+            if amounts.pending > 0 {
+                Text(tCopy("\(amounts.pending) 笔费用待核", "\(amounts.pending) fees pending")).foregroundStyle(.secondary)
+            }
+            if amounts.referenceFees {
                 Text(tCopy("含参考费率", "Reference fees")).foregroundStyle(.secondary)
             }
         }
@@ -490,56 +504,71 @@ struct IntradayTBoardView: View {
     }
 
     private func totals(for scope: [Row], all: [Row], pickedCount: Int) -> some View {
-        let paired = scope.filter(\.isPaired)
-        let showLockedTotal = board.showsCompleted && paired.isEmpty && !scope.isEmpty
-        let valued = board.showsCompleted && !showLockedTotal ? paired : scope
-        let gross = valued.compactMap(\.gross)
-        let net = valued.compactMap(\.net)
+        let amounts = Amounts(scope)
+        let showPaired = board.showsCompleted && !amounts.paired.isEmpty
+        let showLockedTotal = board.showsCompleted && !showPaired && !scope.isEmpty
+        let gross = showPaired ? amounts.paired.compactMap(\.realizedGross) : amounts.estimates.compactMap(\.estimatedGross)
+        let net = showPaired ? amounts.verified : amounts.estimated
         let grossAmount = gross.isEmpty ? nil : gross.reduce(0, +)
         let netAmount = net.isEmpty ? nil : net.reduce(0, +)
         let hasReferenceQuote = scope.contains { !$0.isCompleted && $0.gross != nil && $0.snapshot.quoteStatus == .reference }
-        let hasReferenceFees = valued.contains { !$0.isPaired && $0.net != nil && $0.snapshot.usesReferenceFees }
+        let hasReferenceFees = amounts.referenceFees
         let label = pickedCount > 0 ? tCopy("选中 \(pickedCount) 笔", "\(pickedCount) selected") : tCopy("全部", "All")
-        let grossTitle = showLockedTotal ? tCopy("锁定金额", "Locked gross")
+        let grossTitle = showLockedTotal ? tCopy("锁价预估毛额", "Locked est. gross")
             : board.showsCompleted ? tCopy("已配对毛额", "Paired gross") : tCopy("做 T 金额", "T amount")
-        let netTitle = showLockedTotal ? tCopy("锁定净额", "Locked net")
+        let netTitle = showLockedTotal ? tCopy("锁价预估净额", "Locked est. net")
+            : showPaired && amounts.pending > 0 ? tCopy("已核配对净额", "Verified paired net")
             : board.showsCompleted ? tCopy("已配对净额", "Paired net") : tCopy("扣费后预估", "Estimated net")
         let selectAll = all.map(\.id)
-        return HStack(alignment: .top, spacing: 9) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 4) {
-                    Button {
-                        if pickedCount == all.count { board.pickedIDs.subtract(selectAll) }
-                        else { board.pickedIDs.formUnion(selectAll) }
-                    } label: {
-                        Image(systemName: pickedCount == 0 ? "square" : pickedCount == all.count
-                              ? "checkmark.square.fill" : "minus.square.fill")
-                            .foregroundStyle(Color.accentColor)
+        return VStack(spacing: 4) {
+            HStack(alignment: .top, spacing: 9) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        Button {
+                            if pickedCount == all.count { board.pickedIDs.subtract(selectAll) }
+                            else { board.pickedIDs.formUnion(selectAll) }
+                        } label: {
+                            Image(systemName: pickedCount == 0 ? "square" : pickedCount == all.count
+                                  ? "checkmark.square.fill" : "minus.square.fill")
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        .buttonStyle(.pressable)
+                        .disabled(all.isEmpty)
+                        .accessibilityLabel(pickedCount == all.count ? tCopy("清除勾选", "Clear selection") : tCopy("全选", "Select all"))
+                        Text(label + " · " + grossTitle)
+                            .font(.caption).foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.pressable)
-                    .disabled(all.isEmpty)
-                    .accessibilityLabel(pickedCount == all.count ? tCopy("清除勾选", "Clear selection") : tCopy("全选", "Select all"))
-                    Text(label + " · " + grossTitle)
+                    Text(tMoney(grossAmount))
+                        .font(.system(size: 23, weight: .semibold)).monospacedDigit()
+                        .foregroundStyle(netColor(grossAmount)).lineLimit(1).minimumScaleFactor(0.58)
+                        .accessibilityIdentifier("intraday-t-total-gross")
+                    Text(showPaired ? tCopy("配对 \(gross.count) / \(scope.count) 笔", "Paired \(gross.count) / \(scope.count)")
+                         : hasReferenceQuote ? tCopy("休市参考 · \(gross.count) / \(scope.count) 笔", "Reference quote · \(gross.count) / \(scope.count)")
+                         : tCopy("\(gross.count) / \(scope.count) 笔有金额", "\(gross.count) / \(scope.count) valued"))
+                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(netTitle)
                         .font(.caption).foregroundStyle(.secondary)
-                }
-                Text(tMoney(grossAmount))
-                    .font(.system(size: 23, weight: .semibold)).monospacedDigit()
-                    .foregroundStyle(netColor(grossAmount)).lineLimit(1).minimumScaleFactor(0.58)
-                    .accessibilityIdentifier("intraday-t-total-gross")
-                Text(hasReferenceQuote ? tCopy("休市参考 · \(gross.count) / \(scope.count) 笔", "Reference quote · \(gross.count) / \(scope.count)")
-                     : tCopy("\(gross.count) / \(scope.count) 笔有金额", "\(gross.count) / \(scope.count) valued"))
-                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-            }.frame(maxWidth: .infinity, alignment: .leading)
-            VStack(alignment: .trailing, spacing: 2) {
-                Text(netTitle)
-                    .font(.caption).foregroundStyle(.secondary)
-                Text(tMoney(netAmount))
-                    .font(.system(size: 16, weight: .semibold)).monospacedDigit()
-                    .foregroundStyle(netColor(netAmount)).lineLimit(1).minimumScaleFactor(0.64)
-                if hasReferenceFees {
-                    Text(tCopy("含参考费率", "Reference fees")).font(.caption2).foregroundStyle(.secondary)
-                }
-            }.frame(maxWidth: .infinity, alignment: .trailing)
+                    Text(tMoney(netAmount))
+                        .font(.system(size: 16, weight: .semibold)).monospacedDigit()
+                        .foregroundStyle(netColor(netAmount)).lineLimit(1).minimumScaleFactor(0.64)
+                    if amounts.pending > 0 {
+                        Text(tCopy("\(amounts.pending) 笔费用待核", "\(amounts.pending) fees pending")).font(.caption2).foregroundStyle(.orange)
+                    } else if hasReferenceFees && !showPaired {
+                        Text(tCopy("含参考费率", "Reference fees")).font(.caption2).foregroundStyle(.secondary)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            if showPaired && !amounts.estimates.isEmpty {
+                Divider()
+                HStack(spacing: 5) {
+                    Text(tCopy("锁价预估净额", "Locked est. net"))
+                    if hasReferenceFees { Text(tCopy("含参考费率", "Reference fees")) }
+                    Spacer(minLength: 0)
+                    groupAmount("", amounts: amounts.estimated)
+                }.font(.caption).foregroundStyle(.secondary)
+            }
         }
         .padding(9).background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
     }
@@ -628,7 +657,8 @@ struct IntradayTBoardView: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 if row.net != nil {
-                                    Text(snapshot.usesReferenceFees ? tCopy("参考净", "Ref. net") : tCopy("净", "Net"))
+                                    Text(record.lockedPrice != nil ? tCopy("预估净", "Est. net")
+                                         : snapshot.usesReferenceFees ? tCopy("参考净", "Ref. net") : tCopy("净", "Net"))
                                         .foregroundStyle(.secondary)
                                     Text(tMoney(row.net)).foregroundStyle(netColor(row.net))
                                 } else if row.isCompleted && snapshot.feesPending {
@@ -730,7 +760,12 @@ struct IntradayTBoardView: View {
         let snap = row.snapshot
         if snap.needsReview || row.record.lockedPrice != nil || row.isCompleted { return nil }
         switch snap.quoteStatus {
-        case .unavailable, .stale, .reference: return nil
+        case .unavailable, .stale: return nil
+        case .reference:
+            let calendar = IntradayTBoardStore.marketCalendar
+            let style = Date.FormatStyle(locale: PulseLocalization.currentLocale, calendar: calendar, timeZone: calendar.timeZone)
+                .month(.twoDigits).day(.twoDigits).hour().minute()
+            return snap.quoteTime?.formatted(style)
         case .live:
             guard let gap = snap.amountToTarget else { return nil }
             if gap == 0 { return tCopy("已到目标", "At target") }

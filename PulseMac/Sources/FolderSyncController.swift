@@ -247,8 +247,15 @@ private enum FolderSyncFileIO {
 final class FolderSyncController {
     struct ConflictSummary: Identifiable {
         let id: String
-        let count: Int
-        let examples: [String]
+        let rows: [ConflictRow]
+        var count: Int { rows.count }
+    }
+
+    struct ConflictRow: Identifiable, Equatable {
+        let id: WatchlistSyncMerge.ConflictKey
+        let title: String
+        let local: String
+        let remote: String
     }
 
     struct PositionAllocationConflictSummary: Identifiable {
@@ -417,7 +424,7 @@ final class FolderSyncController {
         Task { @MainActor [weak self] in await self?.performSync(generation: generation) }
     }
 
-    func resolveConflicts(peerID: String, choosingRemote: Bool) {
+    func resolveConflicts(peerID: String, choices: WatchlistSyncMerge.Choices) {
         guard isConfigured, let pending = pendingConflicts[peerID] else { return }
         guard !isSyncing else { return }
         isSyncing = true
@@ -427,7 +434,7 @@ final class FolderSyncController {
             await self?.performResolution(
                 peerID: peerID,
                 expected: pending,
-                choosingRemote: choosingRemote,
+                choices: choices,
                 generation: generation
             )
         }
@@ -555,7 +562,7 @@ final class FolderSyncController {
     private func performResolution(
         peerID: String,
         expected: PendingConflict,
-        choosingRemote: Bool,
+        choices: WatchlistSyncMerge.Choices,
         generation: Int
     ) async {
         defer { finishSync() }
@@ -621,8 +628,7 @@ final class FolderSyncController {
             guard saveConflictBackup(local: local, remote: freshPeerFile.snapshot, peerID: peerID) else {
                 throw FolderSyncError.conflictBackupFailed
             }
-            let resolution: WatchlistSyncMerge.ConflictResolution = choosingRemote ? .remote : .local
-            let resolved = try WatchlistSyncMerge.resolveValidated(latest, choosing: resolution)
+            let resolved = try WatchlistSyncMerge.resolveValidated(latest, choices: choices)
             applyingRemote = true
             _ = store.applySyncSnapshot(resolved)
             applyingRemote = false
@@ -808,5 +814,97 @@ private enum FolderSyncError: LocalizedError, Equatable {
         case .ownFilePendingDownload: PulseLocalization.localizedString("sync.error.ownFilePendingDownload")
         case .newerVersion: PulseLocalization.localizedString("sync.error.newerVersion")
         }
+    }
+}
+
+extension FolderSyncController {
+    static func conflictSummary(peerID: String, trades: [WatchlistSyncMerge.TransactionConflict],
+                                allocations: [WatchlistSyncMerge.PositionAllocationConflict],
+                                brokerage: WatchlistSyncMerge.BrokerageConflict?) -> ConflictSummary {
+        let zh = PulseLocalization.currentLanguageIdentifier.hasPrefix("zh")
+        let absent = zh ? "无记录" : "Absent"
+        func number(_ value: Double) -> String { value.formatted(.number.precision(.fractionLength(0...8))) }
+        func cash(_ value: BrokerageCashBalance) -> String {
+            number(value.amount) + " · " + value.updatedAt.formatted(date: .numeric, time: .shortened)
+        }
+        func portfolio(_ snapshot: WatchlistSyncSnapshot, _ account: BrokerageAccountID) -> BrokerageAccountPortfolio? {
+            account == .unassigned
+                ? .init(accountID: account, items: snapshot.items, groups: snapshot.groups,
+                        retainedHistoryItems: snapshot.retainedHistoryItems, settings: snapshot.accountSettings)
+                : snapshot.brokerageAccounts?.first { $0.accountID == account }
+        }
+        func trade(_ value: PositionTransaction?) -> String {
+            guard let value else { return absent }
+            let side = switch value.kind {
+            case .buy: zh ? "买" : "Buy"
+            case .sell: zh ? "卖" : "Sell"
+            case .adjustment: zh ? "校准" : "Adjust"
+            }
+            let fees = value.fee.map(number) ?? "—"
+            return "\(side) \(number(value.quantity)) × \(number(value.price))\n"
+                + value.date.formatted(date: .numeric, time: .omitted) + (zh ? " · 费 " : " · Fee ") + fees
+                + (value.note.map { "\n" + $0 } ?? "")
+        }
+        func allocation(_ value: PositionAllocation?) -> String {
+            guard let value else { return absent }
+            return PositionPool.activeCases.compactMap { pool -> String? in
+                let sum = value.portions.filter { $0.pool.effectivePurpose == pool }.reduce(0) { $0 + $1.quantity }
+                return sum > 0 ? pool.title + " " + number(sum) : nil
+            }.joined(separator: " · ")
+        }
+        var rows: [ConflictRow] = []
+        if let brokerage {
+            for group in brokerage.dependencyGroups {
+                func description(_ snapshot: WatchlistSyncSnapshot) -> String {
+                    group.map { scope in
+                        let label = AccountIdentity.title(scope.accountID) + " " + scope.symbol.displayCode
+                        guard let source = portfolio(snapshot, scope.accountID),
+                              let item = (source.items + source.retainedHistoryItems).first(where: { $0.symbol == scope.symbol })
+                        else { return label + " · " + absent }
+                        return label + (zh ? " · 持仓 " : " · Held ") + number(item.positionQuantity)
+                            + (zh ? " · 计划 " : " · Plans ") + String(item.plans.count)
+                            + item.transactions.map { "\n" + trade($0) }.joined()
+                    }.joined(separator: "\n")
+                }
+                rows.append(.init(id: .dependency(group), title: zh ? "关联账本整组选择" : "Linked ledgers · choose together",
+                                  local: description(brokerage.local), remote: description(brokerage.remote)))
+            }
+            for key in brokerage.settingKeys {
+                let field: String
+                switch key.field {
+                case .cash: field = zh ? "现金" : "Cash"
+                case .poolLimit: field = zh ? "仓位预算" : "Pool budget"
+                case .scenario: field = zh ? "预算情景" : "Budget scenario"
+                case .sector: field = zh ? "板块上限" : "Sector limit"
+                }
+                func value(_ snapshot: WatchlistSyncSnapshot) -> String {
+                    guard let settings = portfolio(snapshot, key.accountID)?.settings else { return absent }
+                    switch key.field {
+                    case .cash: return settings.cashBalances[key.key].map(cash) ?? absent
+                    case .sector: return settings.sectorLimits[key.key].map { number($0) + "%" } ?? absent
+                    case .poolLimit:
+                        return settings.poolLimits.first { "\($0.currency)|\($0.pool.rawValue)" == key.key }
+                            .map { number($0.amount) } ?? absent
+                    case .scenario:
+                        return settings.scenarios.first { $0.id.uuidString == key.key }
+                            .map { $0.name + " · " + String($0.planIDs.count) + (zh ? " 个计划" : " plans") } ?? absent
+                    }
+                }
+                rows.append(.init(id: .setting(key), title: "\(AccountIdentity.title(key.accountID)) · \(field) · \(key.key)",
+                                  local: value(brokerage.local), remote: value(brokerage.remote)))
+            }
+        }
+        for c in trades {
+            let scope = WatchlistSyncMerge.AccountSymbolScope(accountID: c.accountID, symbol: c.symbol)
+            rows.append(.init(id: .trade(scope, c.transactionID),
+                              title: "\(AccountIdentity.title(c.accountID)) · \(c.symbol.displayCode) · \(c.transactionID.uuidString.prefix(8))",
+                              local: trade(c.local), remote: trade(c.remote)))
+        }
+        for c in allocations {
+            rows.append(.init(id: .allocation(.init(accountID: c.accountID, symbol: c.symbol)),
+                              title: "\(AccountIdentity.title(c.accountID)) · \(c.symbol.displayCode) · " + (zh ? "仓位分账" : "Allocation"),
+                              local: allocation(c.local), remote: allocation(c.remote)))
+        }
+        return .init(id: peerID, rows: rows)
     }
 }

@@ -147,22 +147,49 @@ public enum WatchlistSyncMerge {
         case remote
     }
 
+    /// Display order and truncated IDs are never used for resolving conflicts.
+    public enum ConflictKey: Sendable, Hashable {
+        case trade(AccountSymbolScope, UUID)
+        case allocation(AccountSymbolScope)
+        case dependency([AccountSymbolScope])
+        case setting(AccountSettingKey)
+    }
+
+    public typealias Choices = [ConflictKey: ConflictResolution]
+    public enum SelectionError: Error { case changedScope }
+
+    public static func resolveValidated(_ result: Result, choices: Choices) throws -> WatchlistSyncSnapshot {
+        var keys = Set(result.conflicts.map {
+            ConflictKey.trade(.init(accountID: $0.accountID, symbol: $0.symbol), $0.transactionID)
+        })
+        for c in result.positionAllocationConflicts {
+            keys.insert(.allocation(.init(accountID: c.accountID, symbol: c.symbol)))
+        }
+        if let c = result.brokerageConflict {
+            keys.formUnion(c.settingKeys.map(ConflictKey.setting))
+            keys.formUnion(c.dependencyGroups.map(ConflictKey.dependency))
+        }
+        guard keys == Set(choices.keys) else { throw SelectionError.changedScope }
+        let snapshot = WatchlistAccountSyncMerge.resolve(result) { choices[$0] ?? .local }
+        try WatchlistAccountSyncMerge.validate(snapshot, against: result.mergeBase)
+        return snapshot
+    }
+
     /// A conflict choice applies to every conflicting transaction in this merge.
     /// Choosing a missing value means the chosen device deleted that transaction.
     public static func resolve(
         _ result: Result,
         choosing resolution: ConflictResolution
     ) -> WatchlistSyncSnapshot {
-        if result.ledgerResults != nil {
-            return WatchlistAccountSyncMerge.resolve(result, choosing: resolution)
-        }
-        return resolveFlat(result, choosing: resolution)
+        WatchlistAccountSyncMerge.resolve(result) { _ in resolution }
     }
 
-    static func resolveFlat(_ result: Result, choosing resolution: ConflictResolution) -> WatchlistSyncSnapshot {
+    static func resolveFlat(_ result: Result, account: BrokerageAccountID?,
+                            choose: (ConflictKey) -> ConflictResolution) -> WatchlistSyncSnapshot {
         var snapshot = result.snapshot
         for conflict in result.conflicts {
-            var selected = resolution == .local ? conflict.local : conflict.remote
+            let scope = AccountSymbolScope(accountID: account ?? conflict.accountID, symbol: conflict.symbol)
+            var selected = choose(.trade(scope, conflict.transactionID)) == .local ? conflict.local : conflict.remote
             if selected?.planExecution == nil {
                 selected?.planExecution = conflict.local?.planExecution ?? conflict.remote?.planExecution ?? conflict.base?.planExecution
             }
@@ -192,8 +219,9 @@ public enum WatchlistSyncMerge {
             )
         }
         for conflict in result.positionAllocationConflicts {
+            let scope = AccountSymbolScope(accountID: account ?? conflict.accountID, symbol: conflict.symbol)
             replacePositionAllocation(
-                resolution == .local ? conflict.local : conflict.remote,
+                choose(.allocation(scope)) == .local ? conflict.local : conflict.remote,
                 for: conflict.symbol,
                 in: &snapshot
             )

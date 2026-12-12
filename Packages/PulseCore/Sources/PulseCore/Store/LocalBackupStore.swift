@@ -147,6 +147,7 @@ public struct LocalBackupStore: Sendable {
     @discardableResult
     public func createDailyBackup(
         snapshot: WatchlistSyncSnapshot,
+        intradayBoard: Data? = nil,
         at date: Date = .now,
         calendar: Calendar = .current
     ) throws -> LocalBackupRecord? {
@@ -159,7 +160,7 @@ public struct LocalBackupStore: Sendable {
         let id = String(format: "daily-%04d-%02d-%02d", year, month, day)
         let destination = fileURL(for: id)
         guard !FileManager.default.fileExists(atPath: destination.path) else { return nil }
-        try write(snapshot, to: destination, modificationDate: date)
+        try write(snapshot, intradayBoard: intradayBoard, to: destination, modificationDate: date)
         try pruneBackups(keeping: id)
         return LocalBackupRecord(id: id, kind: .daily, createdAt: date)
     }
@@ -168,6 +169,7 @@ public struct LocalBackupStore: Sendable {
     public func createBackup(
         kind: LocalBackupKind,
         snapshot: WatchlistSyncSnapshot,
+        intradayBoard: Data? = nil,
         at date: Date = .now
     ) throws -> LocalBackupRecord {
         guard kind != .daily else { throw BackupError.invalidKind }
@@ -179,7 +181,7 @@ public struct LocalBackupStore: Sendable {
         let prefix = kind == .manual ? "manual" : "pre-restore"
         let timestamp = nextTimestamp(at: date)
         let id = "\(prefix)-\(String(format: "%016lld", timestamp))-\(UUID().uuidString.lowercased())"
-        try write(snapshot, to: fileURL(for: id), modificationDate: date)
+        try write(snapshot, intradayBoard: intradayBoard, to: fileURL(for: id), modificationDate: date)
         try pruneBackups(keeping: id)
         return LocalBackupRecord(id: id, kind: kind, createdAt: date)
     }
@@ -210,13 +212,32 @@ public struct LocalBackupStore: Sendable {
         }
     }
 
-    /// The sync wire decoder rejects unsupported versions and malformed snapshot invariants.
+    // Only local backups carry the board. Keep the peer wire format unchanged.
+    private struct LocalEnvelope: Codable {
+        let localVersion: Int
+        let ledger: Data
+        let intradayBoard: Data
+    }
+
     public func readSnapshot(for backup: LocalBackupRecord) throws -> WatchlistSyncSnapshot {
+        try readBackup(for: backup).snapshot
+    }
+
+    public func readBackup(for backup: LocalBackupRecord) throws -> (snapshot: WatchlistSyncSnapshot, intradayBoard: Data?) {
         guard kind(for: backup.id) == backup.kind else { throw BackupError.invalidRecord }
         let data = try Data(contentsOf: fileURL(for: backup.id), options: [.mappedIfSafe])
-        let snapshot = try WatchlistSyncWireCodec.decode(data, expectedDeviceID: Self.deviceID).snapshot
+        let envelope: LocalEnvelope?
+        if let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+           object["localVersion"] != nil {
+            let decoded = try JSONDecoder().decode(LocalEnvelope.self, from: data)
+            guard decoded.localVersion == 1, !decoded.intradayBoard.isEmpty else { throw BackupError.invalidRecord }
+            envelope = decoded
+        } else {
+            envelope = nil // Existing ledger-only files
+        }
+        let snapshot = try WatchlistSyncWireCodec.decode(envelope?.ledger ?? data, expectedDeviceID: Self.deviceID).snapshot
         try Self.validateSnapshot(snapshot)
-        return snapshot
+        return (snapshot, envelope?.intradayBoard)
     }
 
     private enum BackupError: LocalizedError {
@@ -256,13 +277,20 @@ public struct LocalBackupStore: Sendable {
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directoryURL.path)
     }
 
-    private func write(_ snapshot: WatchlistSyncSnapshot, to destination: URL, modificationDate: Date) throws {
+    private func write(_ snapshot: WatchlistSyncSnapshot, intradayBoard: Data?, to destination: URL, modificationDate: Date) throws {
         try Self.validateSnapshot(snapshot)
-        let data = try WatchlistSyncWireCodec.encode(
+        let ledger = try WatchlistSyncWireCodec.encode(
             deviceID: Self.deviceID,
             updatedAt: modificationDate,
             snapshot: snapshot
         )
+        let data: Data
+        if let intradayBoard {
+            guard !intradayBoard.isEmpty else { throw BackupError.invalidRecord }
+            data = try JSONEncoder().encode(LocalEnvelope(localVersion: 1, ledger: ledger, intradayBoard: intradayBoard))
+        } else {
+            data = ledger
+        }
         let staging = directoryURL.appendingPathComponent(".\(UUID().uuidString).tmp")
         defer { try? FileManager.default.removeItem(at: staging) }
         try data.write(to: staging, options: .atomic)

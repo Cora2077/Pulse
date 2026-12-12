@@ -24,11 +24,16 @@ struct SectorExposureView: View {
         frozenAccount ?? appState.watchlist.activeBrokerageAccountID
     }
 
+    private var portfolio: BrokerageAccountPortfolio {
+        appState.watchlist.brokeragePortfolio(for: draftAccount)
+    }
+    private var holdings: [WatchItem] { PlanAlertController.sectorHoldings(in: portfolio) }
     private var items: [WatchItem] {
-        appState.watchlist.allItems.filter { $0.supportsPosition && (!onlyPositions || $0.hasPosition) }
+        if onlyPositions { return holdings }
+        return (portfolio.items + portfolio.retainedHistoryItems.filter(\.hasPosition)).filter(\.supportsPosition)
     }
     private var allocation: PortfolioAllocation.Result {
-        PortfolioAllocation.calculate(positions: appState.watchlist.allItems.map { item in
+        PortfolioAllocation.calculate(positions: holdings.map { item in
             .init(symbol: item.symbol, name: item.resolvedDisplayName, quantity: item.positionQuantity,
                   price: appState.market.quote(for: item.symbol)?.price,
                   currencyCode: item.symbol.currencyCode, supportsPosition: item.supportsPosition)
@@ -36,7 +41,7 @@ struct SectorExposureView: View {
     }
     private var sectors: [SectorExposure] {
         SectorExposure.make(allocation: allocation, sectors: Dictionary(uniqueKeysWithValues:
-            appState.watchlist.allItems.map { ($0.symbol, $0.tradingProfile?.sector ?? "") }))
+            holdings.map { ($0.symbol, $0.tradingProfile?.sector ?? "") }))
     }
 
     var body: some View {

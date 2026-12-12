@@ -5,6 +5,13 @@ import PulseCore
 @MainActor
 @Observable
 final class LocalBackupController {
+    struct Preview {
+        let ledger: LocalBackupPreview
+        let currentBoard: Data?
+        let targetBoard: Data?
+        let boardCount: Int?
+    }
+
     private static let enabledKey = "pulse.localBackups.enabled.v1"
     private static let checkInterval: UInt64 = 15 * 60 * 1_000_000_000
 
@@ -15,6 +22,7 @@ final class LocalBackupController {
     private(set) var lastBackupAt: Date?
 
     @ObservationIgnored private let watchlist: WatchlistStore
+    @ObservationIgnored private let board: IntradayTBoardStore?
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let backupStore: LocalBackupStore
     @ObservationIgnored private let applySnapshot: (WatchlistSyncSnapshot) throws -> Void
@@ -23,6 +31,7 @@ final class LocalBackupController {
 
     init(
         store: WatchlistStore,
+        board: IntradayTBoardStore? = nil,
         backupStore: LocalBackupStore = LocalBackupStore(
             bundleIdentifier: Bundle.main.bundleIdentifier ?? "app.pulse.mac"
         ),
@@ -31,6 +40,7 @@ final class LocalBackupController {
         applySnapshot: @escaping (WatchlistSyncSnapshot) throws -> Void
     ) {
         self.watchlist = store
+        self.board = board
         self.backupStore = backupStore
         self.defaults = defaults
         self.isAvailable = isAvailable
@@ -64,17 +74,22 @@ final class LocalBackupController {
         }
     }
 
+    var directoryURL: URL { backupStore.directoryURL }
+
+    private func verifiedBackup(_ kind: LocalBackupKind, _ snapshot: WatchlistSyncSnapshot, _ data: Data?) throws -> LocalBackupRecord {
+        let record = try backupStore.createBackup(kind: kind, snapshot: snapshot, intradayBoard: data)
+        let saved = try backupStore.readBackup(for: record)
+        guard saved.snapshot == snapshot, saved.intradayBoard == data else {
+            throw NSError(domain: "PulseBackup", code: 3, userInfo: [NSLocalizedDescriptionKey: "备份完整性校验失败。"])
+        }
+        return record
+    }
+
     @discardableResult
     func createManualBackup() -> Bool {
         guard isAvailable else { return false }
         do {
-            let snapshot = watchlist.syncSnapshot()
-            let record = try backupStore.createBackup(kind: .manual, snapshot: snapshot)
-            guard try backupStore.readSnapshot(for: record) == snapshot else {
-                throw NSError(domain: "PulseBackup", code: 3, userInfo: [
-                    NSLocalizedDescriptionKey: "备份完整性校验失败。"
-                ])
-            }
+            let record = try verifiedBackup(.manual, watchlist.syncSnapshot(), board?.backupData())
             lastBackupAt = record.createdAt
             lastError = nil
             refreshBackups()
@@ -85,12 +100,18 @@ final class LocalBackupController {
         }
     }
 
-    func preview(for record: LocalBackupRecord) throws -> LocalBackupPreview {
+    func preview(for record: LocalBackupRecord) throws -> Preview {
         guard isAvailable else { throw ControllerError.unavailable }
         do {
-            let target = try backupStore.readSnapshot(for: record)
+            let target = try backupStore.readBackup(for: record)
+            let count = try target.intradayBoard.map { data in
+                guard let board else { throw ControllerError.unavailable }
+                return try board.prepareRestore(data).count
+            }
+            let result = Preview(ledger: LocalBackupPreview(current: watchlist.syncSnapshot(), target: target.snapshot),
+                                 currentBoard: try board?.backupData(), targetBoard: target.intradayBoard, boardCount: count)
             lastError = nil
-            return LocalBackupPreview(current: watchlist.syncSnapshot(), target: target)
+            return result
         } catch {
             lastError = errorMessage(error)
             throw error
@@ -100,26 +121,28 @@ final class LocalBackupController {
     /// Applies only the exact current snapshot the user reviewed. A changed
     /// watchlist refreshes the preview and requires another explicit confirmation.
     @discardableResult
-    func restore(_ record: LocalBackupRecord, afterReviewing preview: LocalBackupPreview) -> Bool {
+    func restore(_ record: LocalBackupRecord, afterReviewing preview: Preview) -> Bool {
         guard isAvailable else { return false }
         do {
-            let target = try backupStore.readSnapshot(for: record)
+            let target = try backupStore.readBackup(for: record)
             let current = watchlist.syncSnapshot()
-            guard preview.stillReviews(current: current, target: target) else {
+            let currentBoard = try board?.backupData()
+            guard preview.ledger.stillReviews(current: current, target: target.snapshot),
+                  preview.currentBoard == currentBoard, preview.targetBoard == target.intradayBoard else {
                 lastError = PulseLocalization.currentLanguageIdentifier.hasPrefix("zh")
-                    ? "预览后自选数据已变化，请重新选择备份并核对预览后再确认。"
-                    : "Your watchlist changed after this preview. Select the backup again, review the updated counts, and confirm."
+                    ? "预览后账本或做 T 看板已变化，请重新选择备份并核对预览后再确认。"
+                    : "The ledger or T board changed after this preview. Select the backup again, review the updated counts, and confirm."
                 return false
             }
 
             // Keep an independent pre-restore file before the destructive callback can run.
-            let preRestore = try backupStore.createBackup(kind: .preRestore, snapshot: current)
-            guard try backupStore.readSnapshot(for: preRestore) == current else {
-                throw NSError(domain: "PulseBackup", code: 2, userInfo: [
-                    NSLocalizedDescriptionKey: "无法确认恢复前备份完整，已停止恢复。"
-                ])
+            let prepared = try target.intradayBoard.map { data in
+                guard let board else { throw ControllerError.unavailable }
+                return try board.prepareRestore(data)
             }
-            try applySnapshot(target)
+            let preRestore = try verifiedBackup(.preRestore, current, currentBoard)
+            try applySnapshot(target.snapshot)
+            prepared?.apply()
             lastBackupAt = preRestore.createdAt
             lastError = nil
             refreshBackups()
@@ -170,7 +193,7 @@ final class LocalBackupController {
     private func createDailyBackupIfNeeded() {
         guard isAvailable, isEnabled else { return }
         do {
-            let record = try backupStore.createDailyBackup(snapshot: watchlist.syncSnapshot())
+            let record = try backupStore.createDailyBackup(snapshot: watchlist.syncSnapshot(), intradayBoard: board?.backupData())
             if let record {
                 lastBackupAt = record.createdAt
                 lastError = nil

@@ -9,9 +9,18 @@ struct PoolSyncConflictSheet: View {
     let summary: FolderSyncController.ConflictSummary?
     let isWorking: Bool
     var errorMessage: String? = nil
-    let onResolve: (Bool) -> Void
+    let onResolve: (WatchlistSyncMerge.Choices) -> Void
     var onResolved: (() -> Void)? = nil
     let onCancel: () -> Void
+
+    /// The shared card already compares standalone allocations. Only linked
+    /// ledgers need an additional allocation breakdown in this sheet.
+    private var linkedAllocations: [FolderSyncController.PositionAllocationConflictSummary] {
+        conflicts.filter { conflict in
+            let scope = WatchlistSyncMerge.AccountSymbolScope(accountID: conflict.accountID, symbol: conflict.symbol)
+            return summary?.rows.contains { $0.id == .allocation(scope) } != true
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -23,7 +32,7 @@ struct PoolSyncConflictSheet: View {
             }
             ScrollView {
                 VStack(spacing: 8) {
-                    ForEach(conflicts) { conflict in
+                    ForEach(linkedAllocations) { conflict in
                         VStack(alignment: .leading, spacing: 7) {
                             Text("\(AccountIdentity.title(conflict.accountID)) · \(conflict.symbol.displayCode)")
                                 .font(.system(size: 11, weight: .semibold))

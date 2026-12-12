@@ -3105,8 +3105,8 @@ struct PositionPoolsView: View {
                     summary: appState.folderSync.conflictSummaries.first { $0.id == peerID },
                     isWorking: appState.folderSync.isSyncing,
                     errorMessage: appState.folderSync.lastError,
-                    onResolve: { choosingRemote in
-                        appState.folderSync.resolveConflicts(peerID: peerID, choosingRemote: choosingRemote)
+                    onResolve: { choices in
+                        appState.folderSync.resolveConflicts(peerID: peerID, choices: choices)
                     }, onResolved: { activeSheet = nil; undo = nil },
                     onCancel: { activeSheet = nil })
             }

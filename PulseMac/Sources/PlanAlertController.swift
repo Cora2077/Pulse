@@ -54,7 +54,7 @@ final class PlanAlertController: NSObject, UNUserNotificationCenterDelegate {
             for account in store.brokerageAccountsEnabled ? BrokerageAccountID.allCases : [.unassigned] {
                 let portfolio = store.brokeragePortfolio(for: account)
                 var accountLedger = legacy
-                accountLedger.prune(keeping: Set(portfolio.items.flatMap(\.plans).map(\.id)))
+                accountLedger.prune(keeping: Set((portfolio.items + portfolio.retainedHistoryItems).flatMap(\.plans).map(\.id)))
                 ledgers[account.rawValue] = accountLedger
             }
         }
@@ -175,13 +175,11 @@ final class PlanAlertController: NSObject, UNUserNotificationCenterDelegate {
 
     private func items(in account: BrokerageAccountID) -> [WatchItem] {
         let portfolio = store.brokeragePortfolio(for: account)
-        return portfolio.items
+        return portfolio.items + portfolio.retainedHistoryItems
     }
 
     func entries(in account: BrokerageAccountID) -> [TradePlanEntry] {
-        let portfolio = store.brokeragePortfolio(for: account)
-        let followed = Set(portfolio.groups.flatMap(\.symbols))
-        return portfolio.items.filter { followed.contains($0.symbol) }.flatMap { item in
+        items(in: account).flatMap { item in
             item.plans.map { TradePlanEntry(symbol: item.symbol, plan: $0, transactions: store.transactionsForPlan(item.symbol, account: account, planID: $0.id), accountID: account) }
         }
     }
@@ -211,8 +209,18 @@ final class PlanAlertController: NSObject, UNUserNotificationCenterDelegate {
         return matches.count == 1 ? matches[0] : nil
     }
 
+    func notificationEntry(for target: BrokerageAlertTarget) -> TradePlanEntry? {
+        entries(in: target.accountID).first {
+            $0.symbol == target.symbol && $0.plan.id == target.planID
+        }
+    }
+
+    static func sectorHoldings(in portfolio: BrokerageAccountPortfolio) -> [WatchItem] {
+        (portfolio.items + portfolio.retainedHistoryItems).filter { $0.supportsPosition && $0.positionQuantity != 0 }
+    }
+
     private func evaluateSectors(_ center: UNUserNotificationCenter, account: BrokerageAccountID) async {
-        let items = items(in: account).filter { $0.supportsPosition && $0.positionQuantity != 0 }
+        let items = Self.sectorHoldings(in: store.brokeragePortfolio(for: account))
         let quotes = Dictionary(uniqueKeysWithValues: items.compactMap { item -> (SymbolID, Quote)? in
             market.quote(for: item.symbol).map { (item.symbol, $0) }
         })
@@ -295,7 +303,7 @@ final class PlanAlertController: NSObject, UNUserNotificationCenterDelegate {
                 completionHandler(); return
             }
             guard let self, let target = self.target(for: id),
-                  let entry = self.entries(in: target.accountID).first(where: { $0.id == target.planID }) else {
+                  let entry = self.notificationEntry(for: target) else {
                 completionHandler(); return
             }
             if action == Self.snoozeAction { self.snooze(entry.plan, account: target.accountID) }

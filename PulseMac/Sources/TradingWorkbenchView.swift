@@ -97,7 +97,11 @@ struct TradingWorkbenchView: View {
     /// All items, before any market filter, in the store's display order. Kept
     /// separate from the scope filter so the capital summary can state what it
     /// deliberately narrowed.
-    private var allItems: [WatchItem] { appState.watchlist.allItems }
+    private var allItems: [WatchItem] {
+        let store = appState.watchlist
+        let portfolio = store.brokeragePortfolio(for: store.activeBrokerageAccountID)
+        return portfolio.items + portfolio.retainedHistoryItems.filter { $0.hasPosition || !$0.plans.isEmpty }
+    }
     private var marketContext: WorkbenchMarketContext {
         WorkbenchMarketContext(items: allItems + appState.watchlist.tradeHistoryItems)
     }

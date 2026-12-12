@@ -165,7 +165,8 @@ final class AppState {
         self.watchlist = watchlist
         let sharedWatchlist = SharedWatchlist(store: watchlist, defaults: storeDefaults)
         self.sharedWatchlist = sharedWatchlist
-        self.intradayT = IntradayTBoardStore(defaults: storeDefaults, watchlist: watchlist, shared: sharedWatchlist)
+        let intradayT = IntradayTBoardStore(defaults: storeDefaults, watchlist: watchlist, shared: sharedWatchlist)
+        self.intradayT = intradayT
         self.folderSync = folderSync
         self.cloudSyncDefaults = storeDefaults
         self.cloudSyncRequested = storeDefaults.bool(forKey: "pulse.cloudSync.enabled")
@@ -176,7 +177,7 @@ final class AppState {
             sectorLimits: sectorLimits
         )
         self.localBackups = LocalBackupController(
-            store: watchlist,
+            store: watchlist, board: intradayT,
             backupStore: isMainWindowDemo
                 ? LocalBackupStore(
                     bundleIdentifier: "pulse-demo-\(UUID())",

@@ -656,7 +656,7 @@ struct MainWindowView: View {
 
     private func openAlert(_ target: BrokerageAlertTarget) {
         guard target.accountID == appState.watchlist.activeBrokerageAccountID else { return }
-        if let id = target.planID, appState.watchlist.item(for: target.symbol)?.plans.contains(where: { $0.id == id }) == true {
+        if let id = target.planID, appState.watchlist.draftItem(for: target.symbol, account: target.accountID)?.plans.contains(where: { $0.id == id }) == true {
             showOverview(.plans)
             route = .plan(target.symbol, id, .planList)
         } else { selectSymbol(target.symbol) }

@@ -247,6 +247,8 @@ enum TradeMutationSelfTest {
             expect(routeKey(route) == routeKey(.editTrade(symbol, opening.id, .detail(symbol))),
                    "negative-edit: a refusal must not navigate away")
             let refusal = visibleText(in: form)
+            expect(!refusal.contains(PulseLocalization.localizedString("trade.realizedPnL")),
+                   "An opening buy must never show the subsequent sale's realized amount")
             expect(showsRefusal(form, error: .negativePosition),
                    "negative-edit: the store's negative-position reason must be shown inline")
             capture(form, name: "negative-error-light.png", directory: directory)

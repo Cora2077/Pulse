@@ -53,6 +53,33 @@ struct ScopedAccountSyncMergeTests {
         #expect(item(resolved, account: .mengmeng)?.transactions == [independent])
     }
 
+    @Test("Conflicting cash and trades can use different devices only with complete choices")
+    func independentChoices() throws {
+        let original = trade()
+        var base = base()
+        put([original], account: .financing, into: &base)
+        base.brokerageAccounts![0].settings = .init(cashBalances: ["USD": .init(amount: 10, updatedAt: day)])
+        var local = base, remote = base
+        local.brokerageAccounts![0].items[0].transactions[0].price = 110
+        remote.brokerageAccounts![0].items[0].transactions[0].price = 120
+        local.brokerageAccounts![0].settings!.cashBalances["USD"]!.amount = 100
+        remote.brokerageAccounts![0].settings!.cashBalances["USD"]!.amount = 200
+        let result = WatchlistSyncMerge.merge(base: base, local: local, remote: remote)
+        let key = try #require(result.brokerageConflict?.settingKeys.first)
+        var choices: WatchlistSyncMerge.Choices = [.setting(key): .local]
+        #expect(throws: WatchlistSyncMerge.SelectionError.self) {
+            try WatchlistSyncMerge.resolveValidated(result, choices: choices)
+        }
+        choices[.trade(.init(accountID: .financing, symbol: a), original.id)] = .remote
+        let resolved = try WatchlistSyncMerge.resolveValidated(result, choices: choices)
+        #expect(item(resolved, account: .financing)?.transactions.first?.price == 120)
+        #expect(resolved.brokerageAccounts?[0].settings?.cashBalances["USD"]?.amount == 100)
+        choices[.allocation(.init(accountID: .mengmeng, symbol: a))] = .remote
+        #expect(throws: WatchlistSyncMerge.SelectionError.self) {
+            try WatchlistSyncMerge.resolveValidated(result, choices: choices)
+        }
+    }
+
     @Test("Cash conflict selection does not discard sector limits, other cash, or trades")
     func settingsAreFieldScoped() throws {
         var base = base()

@@ -877,10 +877,8 @@ public final class WatchlistStore {
 
     /// Every plan the user can still act on, in group order.
     ///
-    /// Instruments that survive only as dormant history are left out: the
-    /// symbol is not in any group any more, so its plan has no list to
-    /// trigger against and nothing to open. Membership is walked rather than
-    /// `allItems`, and a symbol tagged into two groups contributes once.
+    /// Removing a symbol from the last group does not cancel its plans.
+    /// Append groupless and retained plans once, after followed symbols.
     ///
     /// Order is group order followed by each item's own storage order, which is
     /// already `TradePlan.ordered`. The overview re-sorts by price distance on
@@ -903,6 +901,12 @@ public final class WatchlistStore {
                 })
             }
         }
+        for item in allItems + retainedHistoryItems where !item.plans.isEmpty && seen.insert(item.symbol).inserted {
+            entries.append(contentsOf: item.plans.map {
+                TradePlanEntry(symbol: item.symbol, plan: $0,
+                    transactions: transactionsForPlan(item.symbol, planID: $0.id))
+            })
+        }
         return entries
     }
 
@@ -922,10 +926,19 @@ public final class WatchlistStore {
     /// path every caller can be trusted to take.
     @discardableResult
     public func setTradePlan(_ plan: TradePlan, for symbol: SymbolID) -> Bool {
-        guard let index = allItems.firstIndex(where: { $0.symbol == symbol }),
-              let candidate = TradePlanMutation.setting(plan, on: allItems[index], migrate: { Self.migratedPlan($0) }) else { return false }
-        guard candidate != allItems[index] else { return true }
-        allItems[index] = candidate
+        if let index = allItems.firstIndex(where: { $0.symbol == symbol }) {
+            guard let candidate = TradePlanMutation.setting(plan, on: allItems[index], migrate: { Self.migratedPlan($0) }) else { return false }
+            guard candidate != allItems[index] else { return true }
+            allItems[index] = candidate
+        } else {
+            // Opening a retained plan from a notification must not re-follow its symbol.
+            guard let index = retainedHistoryItems.firstIndex(where: { $0.symbol == symbol }),
+                  retainedHistoryItems[index].plans.contains(where: { $0.id == plan.id }),
+                  let candidate = TradePlanMutation.setting(plan, on: retainedHistoryItems[index],
+                                                            migrate: { Self.migratedPlan($0) }) else { return false }
+            guard candidate != retainedHistoryItems[index] else { return true }
+            retainedHistoryItems[index] = candidate
+        }
         save()
         return true
     }

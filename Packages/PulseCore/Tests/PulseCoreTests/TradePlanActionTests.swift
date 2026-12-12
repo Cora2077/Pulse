@@ -81,7 +81,15 @@ struct TradePlanActionTests {
         #expect(throws: TradePlanExecutionError.stalePlan) {
             try store.deleteTradePlan(changed, for: symbol, account: .financing)
         }
-        try store.deleteTradePlan(revived, for: symbol, account: .financing)
+        store.withBrokerageAccount(.financing) {
+            var edit = revived
+            edit.price = 101
+            #expect(store.setTradePlan(edit, for: symbol))
+            #expect(store.tradePlanEntries.first?.plan.price == 101)
+            #expect(store.item(for: symbol) == nil)
+        }
+        let retained = try #require(store.brokeragePortfolio(for: .financing).retainedHistoryItems.first?.plans.first)
+        try store.deleteTradePlan(retained, for: symbol, account: .financing)
         #expect(store.brokeragePortfolio(for: .financing).retainedHistoryItems.first?.plans.isEmpty == true)
         #expect(store.brokeragePortfolio(for: .mengmeng).items.first?.plans.first?.id == plan.id)
         #expect(store.activeBrokerageAccountID == .unassigned)

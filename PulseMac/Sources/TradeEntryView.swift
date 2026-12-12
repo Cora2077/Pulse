@@ -738,7 +738,9 @@ struct TradeEntryView: View {
         // The preview replaces the *frozen* record, the same one the write will
         // hand back as `expected`. Substituting the live value here would preview
         // an edit against a ledger this form is not allowed to write.
+        let previewID: UUID
         if let editing = frozenOriginal {
+            previewID = editing.id
             guard let existing = transactions.firstIndex(where: { $0.id == editing.id }) else {
                 return nil
             }
@@ -749,8 +751,9 @@ struct TradeEntryView: View {
             updated.date = date
             transactions[existing] = updated
         } else {
+            previewID = UUID()
             transactions.append(PositionTransaction(
-                kind: recordSide == .buy ? .buy : .sell,
+                id: previewID, kind: recordSide == .buy ? .buy : .sell,
                 price: price,
                 quantity: quantity,
                 date: date,
@@ -758,9 +761,7 @@ struct TradeEntryView: View {
             ))
         }
         let ledger = PositionLedger(transactions: transactions)
-        let realized = frozenOriginal.flatMap { target in
-            ledger.entries.first { $0.transaction.id == target.id }?.realizedPnL
-        } ?? ledger.entries.last?.realizedPnL
+        let realized = ledger.entries.first { $0.transaction.id == previewID }?.realizedPnL
         return SimulatedOutcome(
             amount: price * quantity,
             realized: realized,

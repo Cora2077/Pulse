@@ -325,8 +325,8 @@ struct DataSettingsView: View {
             }
 
             ForEach(sync.conflictSummaries) { conflict in
-                SyncConflictCard(summary: conflict, isWorking: sync.isSyncing) { choosingRemote in
-                    sync.resolveConflicts(peerID: conflict.id, choosingRemote: choosingRemote)
+                SyncConflictCard(summary: conflict, isWorking: sync.isSyncing) { choices in
+                    sync.resolveConflicts(peerID: conflict.id, choices: choices)
                 }
             }
 

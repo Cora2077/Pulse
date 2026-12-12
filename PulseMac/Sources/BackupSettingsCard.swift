@@ -4,7 +4,7 @@ import SwiftUI
 struct BackupSettingsCard: View {
     @Environment(AppState.self) private var appState
     @State private var selectedID: String?
-    @State private var selectedPreview: LocalBackupPreview?
+    @State private var selectedPreview: LocalBackupController.Preview?
     @State private var confirmingRestore = false
     @State private var restored = false
 
@@ -34,6 +34,9 @@ struct BackupSettingsCard: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
+            Text(MainWorkspacePage.copy("新备份还包含本机做 T 记录、锁价、成交关联和费率。不会备份未保存的草稿、凭据或设备偏好。备份文件未加密，请妥善保存。",
+                                        "New backups include local T records, locks, links and fees. Drafts, credentials and device preferences are excluded. Keep unencrypted backups private."))
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {
                 Button(PulseLocalization.localizedString("backup.now")) { controller.createManualBackup() }
                     .disabled(!controller.isAvailable)
@@ -45,6 +48,11 @@ struct BackupSettingsCard: View {
                 Spacer(minLength: 0)
             }
 
+            if !controller.backups.isEmpty {
+                Button(MainWorkspacePage.copy("在访达中查看备份", "Show backups in Finder")) {
+                    NSWorkspace.shared.open(controller.directoryURL)
+                }.controlSize(.small)
+            }
             if controller.backups.isEmpty {
                 Text(PulseLocalization.localizedString(
                     controller.isAvailable ? "backup.empty.none" : "backup.empty.unavailable"
@@ -76,7 +84,7 @@ struct BackupSettingsCard: View {
             }
 
             if let selectedBackup, let selectedPreview {
-                preview(selectedBackup, selectedPreview)
+                preview(selectedBackup, selectedPreview.ledger, boardCount: selectedPreview.boardCount)
             }
 
             if let error = controller.lastError {
@@ -103,7 +111,7 @@ struct BackupSettingsCard: View {
         .onAppear { controller.refreshBackups() }
     }
 
-    private func preview(_ backup: LocalBackupRecord, _ preview: LocalBackupPreview) -> some View {
+    private func preview(_ backup: LocalBackupRecord, _ preview: LocalBackupPreview, boardCount: Int?) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             Text(PulseLocalization.localizedString("backup.preview.title", label(for: backup)))
                 .font(.caption.weight(.semibold))
@@ -126,8 +134,14 @@ struct BackupSettingsCard: View {
                 preview.entryChanges.changed
             ))
                 .foregroundStyle(.secondary)
-            Text(PulseLocalization.localizedString("backup.preview.replaces"))
-                .foregroundStyle(.secondary)
+            Text(MainWorkspacePage.copy("所有账户账本将被替换。", "All account ledgers will be replaced."))
+            if let boardCount {
+                Text(MainWorkspacePage.copy("本机做 T 看板将替换为备份中的 \(boardCount) 笔记录及费率。", "Replace the local T board with \(boardCount) saved records and fee settings."))
+                    .foregroundStyle(.orange)
+            } else {
+                Text(MainWorkspacePage.copy("旧备份不含做 T 看板。保留当前记录，恢复后请核对成交关联。", "Legacy backup. Keep the current T board and review its fill links after restoring."))
+                    .foregroundStyle(.orange)
+            }
             if !preview.settingsChangedAccounts.isEmpty {
                 Text(PulseLocalization.localizedString(
                     "backup.preview.cashRestored",

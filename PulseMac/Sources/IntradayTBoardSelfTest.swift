@@ -6,6 +6,7 @@ import SwiftUI
 @MainActor
 enum IntradayTBoardSelfTest {
     static func run() throws {
+        try verifyMixedFees()
         let state = AppState()
         let board = state.intradayT
         let watchlist = state.watchlist
@@ -39,6 +40,21 @@ enum IntradayTBoardSelfTest {
         quote.timestamp = now.addingTimeInterval(31)
         try expect(board.snapshot(for: record, quote: quote, now: now).quoteStatus == .stale, "future quote cannot drive the estimate")
 
+        quote.timestamp = now
+        let lunch = now.addingTimeInterval(7200)
+        let saturday = lunch.addingTimeInterval(5 * 86400)
+        for date in [lunch, saturday] {
+            let stale = board.snapshot(for: record, quote: quote, now: date)
+            try expect(stale.quoteStatus == .stale && stale.estimatedNet == nil, "break cannot revive an old tick")
+        }
+        quote.timestamp = now.addingTimeInterval(3600)
+        try expect(board.snapshot(for: record, quote: quote, now: lunch).quoteStatus == .reference, "morning close")
+        quote.timestamp = now.addingTimeInterval(4 * 86400 + 16200)
+        try expect(board.snapshot(for: record, quote: quote, now: saturday).quoteStatus == .reference, "Friday close")
+        quote.sourceDelay = 900
+        try expect(board.snapshot(for: record, quote: quote, now: saturday).quoteStatus == .stale, "delayed close")
+        quote.sourceDelay = nil
+        quote.timestamp = now.addingTimeInterval(31)
         let ledgerBeforeLock = watchlist.item(for: stock)?.transactions
         do {
             try board.setEstimateLock(for: recordID, price: Decimal(string: "10.123"))
@@ -114,6 +130,8 @@ enum IntradayTBoardSelfTest {
         try board.setEstimateLock(for: record.id, price: Decimal(string: "10.05"))
         let partlyLocked = try require(board.records(for: account).first, "partially paired and locked record")
         let combined = board.snapshot(for: partlyLocked, quote: nil, now: now)
+        let split = IntradayTBoardView.Amounts([.init(record: partlyLocked, snapshot: combined)])
+        try expect(split.verified == [14.5] && split.estimated == [22.5], "locked remainder and verified pair remain separate")
         try expect(combined.isCompleted(partlyLocked)
                    && combined.displayedQuantity(for: partlyLocked) == 400
                    && combined.displayedGross(for: partlyLocked) == 50
@@ -161,6 +179,10 @@ enum IntradayTBoardSelfTest {
         _ = try watchlist.updateTransaction(stock, unverified).get()
         result = board.snapshot(for: record, quote: nil, now: now)
         try expect(result.pendingFeeFillsToday == 1 && result.realizedTodayNet == Decimal(string: "14.50"), "fees pending are excluded and counted")
+        try expect(result.realizedNet == nil && result.displayedNet(for: record) == nil, "incomplete net is not the full net")
+        unverified.fee = 0
+        _ = try watchlist.updateTransaction(stock, unverified).get()
+        try expect(board.snapshot(for: record, quote: nil, now: now).realizedNet == 42, "explicit zero fee resolves the whole row")
         _ = try watchlist.deleteTransaction(stock, id: final.id).get()
         try expect(board.snapshot(for: record, quote: nil, now: now).needsReview, "deleted fill invalidates pairing")
         board.focusAfterFillEdit(recordID, account: account)
@@ -217,8 +239,10 @@ enum IntradayTBoardSelfTest {
         board.expandedID = nil
         board.editingID = nil
         board.pickedIDs = [recordID]
-        quote.timestamp = .now
-        state.market.apply(quotes: [quote, Quote(symbol: etf, price: 1.030, previousClose: 1.032, timestamp: .now)])
+        let renderTime = Date.now
+        quote.timestamp = TradingCalendar.state(of: .sh, at: renderTime) == .regular ? renderTime
+            : IntradayTBoardStore.referenceClose(market: .sh, now: renderTime) ?? renderTime
+        state.market.apply(quotes: [quote, Quote(symbol: etf, price: 1.030, previousClose: 1.032, timestamp: quote.timestamp)])
         if CommandLine.arguments.contains("--export-render-base64") {
             try render(state: state, scheme: .light, name: "t-board-light.png")
             try render(state: state, scheme: .dark, name: "t-board-dark.png")
@@ -230,6 +254,39 @@ enum IntradayTBoardSelfTest {
             board.editingID = searchRow.id
             try render(state: state, scheme: .light, name: "t-board-edit.png")
             try renderGrouping(state: state, symbol: etf)
+        }
+    }
+
+    private static func verifyMixedFees() throws {
+        let suite = "fff.t-fees.\(UUID())"
+        let defaults = try require(UserDefaults(suiteName: suite), "isolated fee fixture")
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = WatchlistStore(defaults: defaults)
+        let board = IntradayTBoardStore(defaults: defaults, watchlist: store,
+            shared: SharedWatchlist(store: store, defaults: defaults))
+        let symbol = SymbolID(market: .sz, code: "002001")
+        store.add(.init(symbol: symbol, name: "Fixture", type: .equity))
+        let day = Date.now
+        let buy = PositionTransaction(kind: .buy, price: 10, quantity: 200, date: day, fee: 4)
+        let sale = PositionTransaction(kind: .sell, price: 11, quantity: 100, date: day, fee: 3)
+        var loss = PositionTransaction(kind: .sell, price: 8, quantity: 100, date: day)
+        for trade in [buy, sale, loss] { store.addTransaction(symbol, trade) }
+        for exits in [[sale, loss], [loss, sale]] {
+            try board.add(account: .unassigned, symbol: symbol, direction: .forward, firstPrice: 10, quantity: 200, date: day)
+            let draft = try require(board.records(for: .unassigned).first, "fee fixture")
+            try board.link(buy.id, to: draft, leg: .first)
+            for fill in exits { try board.link(fill.id, to: draft, leg: .second) }
+            let record = try require(board.records(for: .unassigned).first, "paired fixture")
+            let snapshot = board.snapshot(for: record, quote: nil, now: day)
+            let totals = IntradayTBoardView.Amounts([.init(record: record, snapshot: snapshot)])
+            try expect(snapshot.realizedGross == -100 && snapshot.displayedNet(for: record) == nil
+                       && totals.pending == 1 && totals.verified.isEmpty, "partial fees cannot turn a loss into a gain")
+            loss.fee = 0
+            _ = try store.updateTransaction(symbol, loss).get()
+            try expect(board.snapshot(for: record, quote: nil, now: day).realizedNet == -107, "known zero fee")
+            try board.remove(record.id)
+            loss.fee = nil
+            _ = try store.updateTransaction(symbol, loss).get()
         }
     }
 

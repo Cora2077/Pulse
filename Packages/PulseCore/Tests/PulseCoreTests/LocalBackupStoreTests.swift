@@ -117,6 +117,26 @@ final class LocalBackupStoreTests: XCTestCase {
         XCTAssertThrowsError(try LocalBackupStore.validateSnapshot(snapshot))
     }
 
+    func testCompleteBackupAndLegacyFileCoexist() throws {
+        let (support, store) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: support) }
+        let snapshot = makeSnapshot()
+        let board = Data("fixture".utf8)
+        let legacy = try store.createBackup(kind: .manual, snapshot: snapshot)
+        XCTAssertNil(try store.readBackup(for: legacy).intradayBoard)
+        let daily = try XCTUnwrap(store.createDailyBackup(snapshot: snapshot, intradayBoard: board))
+        for record in [daily, try store.createBackup(kind: .preRestore, snapshot: snapshot, intradayBoard: board)] {
+            let decoded = try store.readBackup(for: record)
+            XCTAssertEqual(decoded.snapshot, snapshot)
+            XCTAssertEqual(decoded.intradayBoard, board)
+        }
+        let url = store.directoryURL.appendingPathComponent(daily.id + ".json")
+        var data = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        data["localVersion"] = 99
+        try JSONSerialization.data(withJSONObject: data).write(to: url)
+        XCTAssertThrowsError(try store.readBackup(for: daily))
+    }
+
     private func makeStore() throws -> (URL, LocalBackupStore) {
         let support = FileManager.default.temporaryDirectory
             .appendingPathComponent("PulseLocalBackupTests-\(UUID().uuidString)", isDirectory: true)

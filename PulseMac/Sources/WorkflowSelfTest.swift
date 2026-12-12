@@ -168,6 +168,36 @@ enum WorkflowSelfTest {
             try Data("{}".utf8).write(to: invalidURL, options: .atomic)
             guard !controller.restore(record, afterReviewing: preview), applied == 1,
                   controller.lastError != nil, store.syncSnapshot() == target else { return false }
+            let board = IntradayTBoardStore(defaults: defaults, watchlist: store,
+                shared: SharedWatchlist(store: store, defaults: defaults))
+            let stock = SymbolInfo(symbol: .init(market: .sz, code: "002001"), name: "Fixture", type: .equity)
+            let account = store.activeBrokerageAccountID
+            try board.add(account: account, symbol: stock.symbol, direction: .forward,
+                          firstPrice: 10, quantity: 100, date: fixtureTime, searchResult: stock)
+            guard let row = board.records(for: account).first else { return false }
+            try board.setEstimateLock(for: row.id, price: 11)
+            try board.setFees(.reference(for: .stock), account: account, kind: .stock)
+            let full = LocalBackupController(store: store, board: board, backupStore: files, defaults: defaults) {
+                _ = try store.restoreBackup($0)
+            }
+            guard full.createManualBackup(), let saved = full.backups.first(where: { $0.kind == .manual }) else { return false }
+            let beforeEdit = try full.preview(for: saved)
+            try board.remove(row.id)
+            try board.setFees(nil, account: account, kind: .stock)
+            guard beforeEdit.boardCount == 1, !full.restore(saved, afterReviewing: beforeEdit),
+                  board.records(for: account).isEmpty else { return false }
+            let cleared = try board.backupData()
+            guard full.restore(saved, afterReviewing: try full.preview(for: saved)),
+                  board.records(for: account).first?.lockedPrice == 11,
+                  board.fees(for: account, kind: .stock) == .reference(for: .stock),
+                  let safety = full.backups.first(where: { $0.kind == .preRestore }),
+                  try files.readBackup(for: safety).intradayBoard == cleared else { return false }
+            let legacy = try files.createBackup(kind: .manual, snapshot: target)
+            let old = try full.preview(for: legacy)
+            guard old.boardCount == nil, full.restore(legacy, afterReviewing: old),
+                  board.records(for: account).first?.lockedPrice == 11 else { return false }
+            let invalid = try files.createBackup(kind: .manual, snapshot: target, intradayBoard: Data("{}".utf8))
+            do { _ = try full.preview(for: invalid); return false } catch { }
             print("PULSE_WORKFLOW_SELFTEST passed: drag geometry and observation isolation, plan routing and currency totals, restore preview, pre-restore preservation, sync callback, failure handling")
             return true
         } catch {

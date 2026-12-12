@@ -116,6 +116,14 @@ enum BrokerageAccountSelfTest {
         for account in [BrokerageAccountID.financing, .mengmeng] {
             store.withBrokerageAccount(account) { _ = store.setTradePlan(sharedPlan, for: symbol) }
         }
+        // Simulate the same persisted revision on both ledgers. Saving each draft
+        // separately stamps a different updatedAt and legitimately re-arms alerts.
+        var fixture = store.syncSnapshot()
+        guard let saved = fixture.brokerageAccounts?[0].items.first?.plans.first(where: { $0.id == sharedPlan.id }),
+              let index = fixture.brokerageAccounts?[1].items.first?.plans.firstIndex(where: { $0.id == sharedPlan.id })
+        else { return false }
+        fixture.brokerageAccounts?[1].items[0].plans[index] = saved
+        _ = store.applySyncSnapshot(fixture)
         let alerts = PlanAlertController(store: store, market: market, defaults: defaults,
                                          isOffline: true, sectorLimits: limits)
         let financeAlert = PlanAlertController.notificationID(account: .financing, planID: sharedPlan.id)
@@ -127,7 +135,7 @@ enum BrokerageAccountSelfTest {
               alerts.target(for: sharedPlan.id.uuidString) == nil,
               alerts.notificationIsDue(sharedPlan, account: .financing, quote: current),
               alerts.notificationIsDue(sharedPlan, account: .mengmeng, quote: current) else { return false }
-        alerts.snooze(sharedPlan, account: .financing)
+        alerts.snooze(saved, account: .financing)
         guard !alerts.notificationIsDue(sharedPlan, account: .financing, quote: current),
               alerts.notificationIsDue(sharedPlan, account: .mengmeng, quote: current),
               store.activeBrokerageAccountID == .unassigned else { return false }
@@ -135,12 +143,25 @@ enum BrokerageAccountSelfTest {
         guard let legacyDefaults = UserDefaults(suiteName: legacySuite) else { return false }
         defer { legacyDefaults.removePersistentDomain(forName: legacySuite) }
         var legacyLedger = PlanAlertLedger()
-        legacyLedger.markDelivered(sharedPlan)
+        legacyLedger.markDelivered(saved)
         legacyDefaults.set(try? JSONEncoder().encode(legacyLedger), forKey: "pulse.planAlerts.delivery.v1")
         let upgradedAlerts = PlanAlertController(store: store, market: market, defaults: legacyDefaults,
                                                  isOffline: true, sectorLimits: limits)
         guard !upgradedAlerts.notificationIsDue(sharedPlan, account: .financing, quote: current),
               !upgradedAlerts.notificationIsDue(sharedPlan, account: .mengmeng, quote: current) else { return false }
+        for (id, account) in [(financeAlert, BrokerageAccountID.financing), (mengmengAlert, .mengmeng)] {
+            guard let target = alerts.target(for: id), let entry = alerts.notificationEntry(for: target),
+                  entry.accountID == account, entry.plan.id == sharedPlan.id else {
+                print("BROKERAGE_SELFTEST callback lookup failed"); return false
+            }
+            store.withBrokerageAccount(account) { store.remove(symbol) }
+            let portfolio = store.brokeragePortfolio(for: account)
+            guard portfolio.retainedHistoryItems.contains(where: { $0.symbol == symbol }),
+                  PlanAlertController.sectorHoldings(in: portfolio).contains(where: { $0.symbol == symbol }),
+                  alerts.notificationEntry(for: target)?.plan == saved,
+                  alerts.notificationIsDue(saved, account: account, quote: current) == (account == .mengmeng)
+            else { print("BROKERAGE_SELFTEST retained coverage failed"); return false }
+        }
         guard assertCardAccountBoard() else { print("BROKERAGE_SELFTEST card-attribution failed"); return false }
         print("BROKERAGE_ACCOUNT_SELFTEST_PASSED mcp-account-required scoped-ledgers selection-restore budget-isolation settings-migration sync-restore all-account-alerts snooze-isolation")
         return true

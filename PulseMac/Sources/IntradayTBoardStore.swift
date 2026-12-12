@@ -47,6 +47,7 @@ struct IntradayTSnapshot {
     var breakEven: Decimal?
     var targetExitPrice: Decimal?
     var netAtTarget: Decimal?
+    var quoteTime: Date?
     var quotePrice: Decimal?
     var quoteStatus: IntradayTQuoteStatus = .unavailable
     var amountToTarget: Decimal?
@@ -534,21 +535,38 @@ final class IntradayTBoardStore {
         }
     }
 
+    // The board only supports Shanghai and Shenzhen. A break does not make
+    // a stale intraday tick current again. Anchor to the last trading close.
+    static func referenceClose(market: Market, now: Date) -> Date? {
+        let day = marketCalendar.startOfDay(for: now)
+        for offset in 0...31 {
+            guard let date = marketCalendar.date(byAdding: .day, value: -offset, to: day) else { return nil }
+            let afternoon = date.addingTimeInterval(15 * 3600)
+            guard TradingCalendar.state(of: market, at: afternoon.addingTimeInterval(-60)) == .regular else { continue }
+            if now >= afternoon { return afternoon }
+            let morning = date.addingTimeInterval(11 * 3600 + 1800)
+            if now >= morning { return morning }
+        }
+        return nil
+    }
+
     func snapshot(for record: IntradayTRecord, quote: Quote?, now: Date) -> IntradayTSnapshot {
         var result = IntradayTSnapshot(firstPrice: record.firstPrice, firstDate: record.date, openQuantity: record.quantity)
         if let quote, quote.symbol == record.symbol,
            quote.timestamp.timeIntervalSinceReferenceDate.isFinite,
            let price = IntradayTCalculation.decimal(quote.price), IntradayTCalculation.isPrice(price) {
             result.quotePrice = price
-            if TradingCalendar.state(of: record.symbol.market, at: now) != .regular {
-                result.quoteStatus = .reference
-            } else if (quote.sourceDelay ?? 0) != 0
-                        || quote.timestamp.timeIntervalSince(now) > 30
-                        || now.timeIntervalSince(quote.timestamp) > 120
-                        || quote.marketState == .closed {
+            result.quoteTime = quote.timestamp
+            let age = now.timeIntervalSince(quote.timestamp)
+            if (quote.sourceDelay ?? 0) != 0 || age < -30 {
                 result.quoteStatus = .stale
+            } else if TradingCalendar.state(of: record.symbol.market, at: now) == .regular {
+                result.quoteStatus = age <= 120 && quote.marketState != .closed ? .live : .stale
+            } else if let close = Self.referenceClose(market: record.symbol.market, now: now),
+                      (-120...120).contains(quote.timestamp.timeIntervalSince(close)) {
+                result.quoteStatus = .reference
             } else {
-                result.quoteStatus = .live
+                result.quoteStatus = .stale
             }
         }
 
@@ -596,6 +614,8 @@ final class IntradayTBoardStore {
                 }
             }
         }
+        // An incomplete sum cannot be labelled as the net for the entire row.
+        if result.feesPending { result.realizedNet = nil }
         if result.openQuantity == 0, result.pairedQuantity > 0 {
             result.exitPrice = record.security.roundedPrice(secondNotional / Decimal(result.pairedQuantity))
             result.exitDate = latestSecondDate
@@ -647,6 +667,61 @@ final class IntradayTBoardStore {
 
     private func reviewRequired(_ record: IntradayTRecord, quote: IntradayTSnapshot) -> IntradayTSnapshot {
         IntradayTSnapshot(firstPrice: quote.firstPrice, firstDate: quote.firstDate, openQuantity: record.quantity,
-                          quotePrice: quote.quotePrice, quoteStatus: quote.quoteStatus, needsReview: true)
+                          quoteTime: quote.quoteTime, quotePrice: quote.quotePrice, quoteStatus: quote.quoteStatus, needsReview: true)
+    }
+}
+
+extension IntradayTBoardStore {
+    /// Use the persisted bytes for stable preview comparisons, including non-string dictionary keys.
+    func backupData() throws -> Data {
+        guard !archiveIsUnreadable else { throw Failure.unreadableArchive }
+        let data = try defaults.data(forKey: Self.key) ?? JSONEncoder().encode(archive)
+        _ = try validatedBoard(data)
+        return data
+    }
+
+    private func validatedBoard(_ data: Data) throws -> Archive {
+        let value = try JSONDecoder().decode(Archive.self, from: data)
+        guard Set(value.records.map(\.id)).count == value.records.count,
+              value.fees.values.allSatisfy(\.isValid) else { throw Failure.unreadableArchive }
+        for row in value.records {
+            guard row.symbol.market.isChinaA, row.symbol.indexID == nil, row.symbol.sectorIndex == nil,
+                  row.symbol.code.utf8.count == 6, row.symbol.code.utf8.allSatisfy({ (48...57).contains($0) }),
+                  row.security.ticks(at: row.firstPrice) != nil, IntradayTCalculation.isQuantity(row.quantity),
+                  row.date.timeIntervalSince1970.isFinite,
+                  row.targetPrice.map({ row.security.ticks(at: $0) != nil }) ?? true,
+                  row.targetNet.map({ !$0.isNaN && abs($0) <= 100_000_000_000_000_000 }) ?? true,
+                  row.lockedPrice.map({ row.security.ticks(at: $0) != nil }) ?? true,
+                  Set(row.secondFills.map(\.fillID)).count == row.secondFills.count
+            else { throw Failure.unreadableArchive }
+            var remaining = row.quantity
+            for fill in row.secondFills {
+                guard fill.quantity > 0, fill.quantity <= remaining, fill.fillID != row.firstFillID else {
+                    throw Failure.unreadableArchive
+                }
+                remaining -= fill.quantity
+            }
+        }
+        for (account, ids) in value.displayOrders ?? [:] {
+            let available = Set(value.records.filter { $0.account == account }.map(\.id))
+            guard Set(ids).count == ids.count, Set(ids).isSubset(of: available) else { throw Failure.unreadableArchive }
+        }
+        return value
+    }
+
+    /// Finish decoding before the ledger is touched. Links are re-evaluated against the restored ledger.
+    func prepareRestore(_ data: Data) throws -> (count: Int, apply: () -> Void) {
+        let restored = try validatedBoard(data)
+        return (restored.records.count, {
+            self.defaults.set(data, forKey: Self.key)
+            self.archive = restored
+            self.cancelAdding()
+            self.expandedID = nil
+            self.editingID = nil
+            self.scrollTargetID = nil
+            self.pickedIDs.removeAll()
+            self.draftExitPrices.removeAll()
+            self.recordedFillNotice = nil
+        })
     }
 }

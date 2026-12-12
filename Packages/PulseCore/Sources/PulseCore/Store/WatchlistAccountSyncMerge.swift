@@ -91,15 +91,29 @@ enum WatchlistAccountSyncMerge {
         return result
     }
 
-    static func resolve(_ result: MergeResult, choosing resolution: Resolution) -> WatchlistSyncSnapshot {
-        guard let ledgers = result.ledgerResults else { return WatchlistSyncMerge.resolveFlat(result, choosing: resolution) }
-        var snapshot = assemble(ledgers.mapValues { WatchlistSyncMerge.resolveFlat($0, choosing: resolution) },
-            named: result.snapshot.brokerageAccounts != nil)
+    static func resolve(_ result: MergeResult,
+                        choose: (WatchlistSyncMerge.ConflictKey) -> Resolution) -> WatchlistSyncSnapshot {
+        guard let ledgers = result.ledgerResults else {
+            return WatchlistSyncMerge.resolveFlat(result, account: nil, choose: choose)
+        }
+        var resolved: [BrokerageAccountID: WatchlistSyncSnapshot] = [:]
+        for (account, ledger) in ledgers {
+            resolved[account] = WatchlistSyncMerge.resolveFlat(ledger, account: account, choose: choose)
+        }
+        var snapshot = assemble(resolved, named: result.snapshot.brokerageAccounts != nil)
         if let conflict = result.brokerageConflict {
-            let selected = portfolios(resolution == .local ? conflict.local : conflict.remote, inheriting: result.mergeBase)
-            applyDependencies(conflict.dependencyGroups.map(Set.init), from: selected, to: &snapshot)
+            let local = portfolios(conflict.local, inheriting: result.mergeBase)
+            let remote = portfolios(conflict.remote, inheriting: result.mergeBase)
+            // Each connected component is indivisible, including its linked plans and allocations.
+            for side in [Resolution.local, .remote] {
+                let groups = conflict.dependencyGroups.filter { choose(.dependency($0)) == side }
+                if !groups.isEmpty {
+                    applyDependencies(groups.map(Set.init), from: side == .local ? local : remote, to: &snapshot)
+                }
+            }
             var values = portfolios(snapshot)
             for key in conflict.settingKeys {
+                let selected = choose(.setting(key)) == .local ? local : remote
                 var portfolio = values[key.accountID] ?? BrokerageAccountPortfolio(accountID: key.accountID)
                 var settings = portfolio.settings ?? BrokerageAccountSettings()
                 selectSetting(key, from: selected[key.accountID]?.settings, into: &settings)

@@ -15,6 +15,10 @@ enum ReviewBoundarySelfTest {
         guard CommandLine.arguments.contains("--main-window-demo") else { return false }
         failures = []; checks = 0
         let state = AppState()
+        if CommandLine.arguments.contains("--export-render-base64") {
+            _ = host(AnyView(BackupSettingsCard().environment(state).padding(12)), width: 380, height: 320,
+                     scheme: .light, name: "backup-settings.png")
+        }
         checkAlertProgress(state)
         checkConflictCard()
         checkPlanActions(state)
@@ -82,19 +86,21 @@ enum ReviewBoundarySelfTest {
         let result = WatchlistSyncMerge.merge(base: base, local: local, remote: remote)
         let summary = FolderSyncController.conflictSummary(peerID: "fictional-peer", trades: result.conflicts,
             allocations: result.positionAllocationConflicts, brokerage: result.brokerageConflict)
-        expect(summary.count == 3 && summary.examples.count == 3, "Card must name trade, cash, and allocation conflicts, not the whole account")
+        expect(summary.count == 3 && summary.rows.first?.local.contains("200") == true && summary.rows.first?.remote.contains("300") == true, "Card must name trade, cash, and allocation conflicts, not the whole account")
         for scheme in [ColorScheme.light, .dark] {
             var choices: [Bool] = []
-            let choose: (Bool) -> Void = { choosingRemote in
+            let choose: (WatchlistSyncMerge.Choices) -> Void = { selection in
+                let choosingRemote = selection.values.allSatisfy { $0 == .remote }
+                expect(selection.count == 3, "Every disputed field needs a choice")
                 choices.append(choosingRemote)
                 do {
-                    let resolved = try WatchlistSyncMerge.resolveValidated(result, choosing: choosingRemote ? .remote : .local)
+                    let resolved = try WatchlistSyncMerge.resolveValidated(result, choices: selection)
                     expect(resolved.brokerageAccounts![1].items.first?.transactions == [independent], "Real card choice must preserve the other account's independent trade")
                     expect(resolved.brokerageAccounts![0].items.first?.transactions.first?.price == (choosingRemote ? 120 : 110), "Real card choice must select only the disputed trade")
                 } catch { expect(false, "Card resolution refused: \(error)") }
             }
             let card = SyncConflictCard(summary: summary, isWorking: false, onChoose: choose)
-            _ = host(AnyView(card.padding(12)), width: 380, height: 320, scheme: scheme, name: "sync-conflicts-\(scheme).png") { root in
+            _ = host(AnyView(card.padding(12)), width: 380, height: 520, scheme: scheme, name: "sync-conflicts-\(scheme).png") { root in
                 let text = recognizedText(root).map(\.text).joined()
                 expect(normalized(text).contains(normalized(PulseLocalization.localizedString("sync.conflict.warning"))), "Rendered warning must explain limited scope and preserved independent changes")
                 press(PulseLocalization.localizedString("sync.conflict.keepLocal"), in: root)
