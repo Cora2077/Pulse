@@ -5,6 +5,25 @@ import XCTest
 final class WatchlistSyncWireCodecTests: XCTestCase {
     private let deviceID = "b7e29c37-3700-48dd-9f4a-475312a2ec41"
 
+    func testBoardIsVersionGatedAndOptionalForOldPeers() throws {
+        let snapshot = makeSnapshot(date: .now)
+        let data = Data("board fixture".utf8)
+        let ordinary = try WatchlistSyncWireCodec.encode(deviceID: deviceID, snapshot: snapshot)
+        XCTAssertNil(try WatchlistSyncWireCodec.decode(ordinary).intradayBoard)
+        let encoded = try WatchlistSyncWireCodec.encode(deviceID: deviceID, snapshot: snapshot, intradayBoard: data)
+        let file = try WatchlistSyncWireCodec.decode(encoded, expectedDeviceID: deviceID)
+        XCTAssertEqual(file.intradayBoard, data)
+        XCTAssertEqual(file.version, 19)
+        XCTAssertEqual(file.snapshot, snapshot)
+        XCTAssertThrowsError(try WatchlistSyncWireCodec.encode(deviceID: deviceID, snapshot: snapshot, intradayBoard: Data()))
+        var payload = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        payload["version"] = 18
+        XCTAssertThrowsError(try WatchlistSyncWireCodec.decode(JSONSerialization.data(withJSONObject: payload)))
+        payload["version"] = 19
+        payload.removeValue(forKey: "intradayBoard")
+        XCTAssertThrowsError(try WatchlistSyncWireCodec.decode(JSONSerialization.data(withJSONObject: payload)))
+    }
+
     func testV3PreservesSubsecondDatesAcrossTheWholeSnapshot() throws {
         let date = Date(timeIntervalSinceReferenceDate: 812_345_678.123_456_7)
         var snapshot = makeSnapshot(date: date)

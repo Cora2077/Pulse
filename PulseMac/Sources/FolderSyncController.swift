@@ -121,7 +121,7 @@ private enum FolderSyncFileIO {
         try? FileManager.default.startDownloadingUbiquitousItem(at: url)
     }
 
-    static func writeOwnFile(bookmark: Data, deviceID: String, snapshot: WatchlistSyncSnapshot) throws -> (String, Data?) {
+    static func writeOwnFile(bookmark: Data, deviceID: String, snapshot: WatchlistSyncSnapshot, intradayBoard: Data) throws -> (String, Data?) {
         try withFolder(bookmark: bookmark) { folder, renewedBookmark in
             let url = folder.appendingPathComponent("Pulse-sync-\(deviceID).json", isDirectory: false)
             let ownPlaceholderExists = try coordinatedContents(of: folder).contains { listedURL in
@@ -134,7 +134,7 @@ private enum FolderSyncFileIO {
                 requestDownload(of: url)
                 throw FolderSyncError.ownFilePendingDownload
             }
-            let data = try WatchlistSyncWireCodec.encode(deviceID: deviceID, snapshot: snapshot)
+            let data = try WatchlistSyncWireCodec.encode(deviceID: deviceID, snapshot: snapshot, intradayBoard: intradayBoard)
             try coordinatedWrite(data, to: url)
             return (folder.path, renewedBookmark)
         }
@@ -284,6 +284,14 @@ final class FolderSyncController {
     private static let legacyBaselineScopesKey = "pulse.folderSync.legacyBaselineScopes.v1"
     private static let pollInterval: UInt64 = 60_000_000_000
 
+    struct BoardConflict: Identifiable {
+        let peerID: String
+        let item: IntradayTBoardStore.SyncConflict
+        var id: String { peerID + "/" + item.id }
+    }
+
+    private let board: IntradayTBoardStore
+    private(set) var boardConflicts: [BoardConflict] = []
     private let store: WatchlistStore
     private let defaults: UserDefaults
     private let deviceID: String
@@ -306,7 +314,8 @@ final class FolderSyncController {
     @ObservationIgnored private var pendingConflicts: [String: PendingConflict] = [:]
     @ObservationIgnored private var folderSelectionGeneration = 0
 
-    init(store: WatchlistStore, defaults: UserDefaults = .standard) {
+    init(store: WatchlistStore, board: IntradayTBoardStore, defaults: UserDefaults = .standard) {
+        self.board = board
         self.store = store
         self.defaults = defaults
 
@@ -325,7 +334,7 @@ final class FolderSyncController {
             Self.associateFolderIdentity(identity, with: scopeID, defaults: defaults)
         }
 
-        store.onLocalSyncChange = { [weak self] _ in
+        let schedule: () -> Void = { [weak self] in
             guard let self, !self.applyingRemote else { return }
             self.localChangeGeneration += 1
             self.localWritePending = true
@@ -336,6 +345,8 @@ final class FolderSyncController {
                 self?.syncNow()
             }
         }
+        store.onLocalSyncChange = { _ in schedule() }
+        board.onLocalSyncChange = schedule
     }
 
     var isConfigured: Bool { defaults.data(forKey: Self.folderBookmarkKey) != nil }
@@ -381,6 +392,7 @@ final class FolderSyncController {
             lastReadAt = nil
             lastWriteAt = nil
             pendingConflicts.removeAll()
+            boardConflicts = []
             conflictSummaries = []
             positionAllocationConflicts = []
             localWritePending = true
@@ -401,6 +413,7 @@ final class FolderSyncController {
         selectedFolderPath = nil
         selectedFolderScopeID = nil
         pendingConflicts.removeAll()
+        boardConflicts = []
         conflictSummaries = []
         positionAllocationConflicts = []
         lastError = nil
@@ -451,7 +464,18 @@ final class FolderSyncController {
         }
     }
 
-    private func performSync(generation: Int) async {
+    func resolveBoardConflict(_ conflict: BoardConflict, useRemote: Bool) {
+        guard !cloudSyncActive, isConfigured, !isSyncing,
+              boardConflicts.contains(where: { $0.id == conflict.id && $0.item == conflict.item }) else { return }
+        isSyncing = true
+        lastError = nil
+        let generation = folderSelectionGeneration
+        Task { [weak self] in
+            await self?.performSync(generation: generation, resolving: conflict, useRemote: useRemote)
+        }
+    }
+
+    private func performSync(generation: Int, resolving choice: BoardConflict? = nil, useRemote: Bool = false) async {
         defer { finishSync() }
         guard generation == folderSelectionGeneration else { return }
         guard let bookmark = defaults.data(forKey: Self.folderBookmarkKey) else { return }
@@ -533,17 +557,30 @@ final class FolderSyncController {
             for peerID in conflictFreePeers { pendingConflicts.removeValue(forKey: peerID) }
             refreshConflictSummaries()
 
+            // A board edit alone leaves the ledger baseline unchanged. Always read
+            // it after merging ledgers so linked fills use the refreshed position.
+            var conflicts: [BoardConflict] = []
+            for peer in batch.peers.sorted(by: { $0.deviceID < $1.deviceID }) {
+                guard pendingConflicts[peer.deviceID] == nil, let data = peer.file?.intradayBoard else { continue }
+                let selected = choice.flatMap { $0.peerID == peer.deviceID ? ($0.item, useRemote) : nil }
+                let result = try board.mergeSyncData(data, resolving: selected)
+                if result.changed { localWritePending = true }
+                conflicts += result.conflicts.map { BoardConflict(peerID: peer.deviceID, item: $0) }
+            }
+            boardConflicts = conflicts.sorted { $0.id < $1.id }
+
             let shouldWrite = localWritePending || !batch.ownFileExists
             guard shouldWrite else { return }
             guard generation == folderSelectionGeneration else { return }
             let generationAtWriteStart = localChangeGeneration
             let currentSnapshot = store.syncSnapshot()
+            let boardData = try board.syncData()
             let writeBookmark = defaults.data(forKey: Self.folderBookmarkKey) ?? bookmark
             let (path, renewedBookmark) = try await Task.detached(priority: .utility) {
                 try FolderSyncFileIO.writeOwnFile(
                     bookmark: writeBookmark,
                     deviceID: ownDeviceID,
-                    snapshot: currentSnapshot
+                    snapshot: currentSnapshot, intradayBoard: boardData
                 )
             }.value
             guard generation == folderSelectionGeneration else { return }
@@ -554,6 +591,9 @@ final class FolderSyncController {
         } catch {
             if generation == folderSelectionGeneration {
                 applyingRemote = false
+                if choice != nil, case IntradayTBoardStore.Failure.missingRecord = error {
+                    rerunRequested = true
+                }
                 lastError = error.localizedDescription
             }
         }
@@ -574,9 +614,10 @@ final class FolderSyncController {
             // Publish the local side to this Mac's own file before resolving. The
             // peer's file remains untouched, so both source snapshots stay available.
             let localBefore = store.syncSnapshot()
+            let boardData = try board.syncData()
             let ownDeviceID = deviceID
             let (_, renewedAfterWrite) = try await Task.detached(priority: .utility) {
-                try FolderSyncFileIO.writeOwnFile(bookmark: bookmark, deviceID: ownDeviceID, snapshot: localBefore)
+                try FolderSyncFileIO.writeOwnFile(bookmark: bookmark, deviceID: ownDeviceID, snapshot: localBefore, intradayBoard: boardData)
             }.value
             guard generation == folderSelectionGeneration else { return }
             if let renewedAfterWrite { defaults.set(renewedAfterWrite, forKey: Self.folderBookmarkKey) }

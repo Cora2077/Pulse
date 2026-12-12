@@ -48,6 +48,20 @@ enum SelfTest {
     @MainActor
     static func runIfRequested() {
         #if DEBUG
+        if CommandLine.arguments.contains("--t-folder-selftest") {
+            guard CommandLine.arguments.contains("--main-window-demo") else { exit(1) }
+            Task { @MainActor in
+                do {
+                    try await IntradayTBoardSelfTest.verifyFolder()
+                    print("PULSE_T_FOLDER_SELFTEST passed")
+                    exit(0)
+                } catch {
+                    print("PULSE_T_FOLDER_SELFTEST failed: \(error)")
+                    exit(1)
+                }
+            }
+            return
+        }
         if CommandLine.arguments.contains("--intraday-t-selftest") {
             guard CommandLine.arguments.contains("--main-window-demo") else { exit(1) }
             do {

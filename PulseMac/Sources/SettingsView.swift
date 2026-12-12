@@ -274,7 +274,7 @@ struct SettingsView: View {
     /// the page to see is a conflict that never gets resolved.
     private var dataRowStatusKey: String {
         let sync = appState.folderSync
-        if sync.lastError != nil || !sync.conflictSummaries.isEmpty {
+        if sync.lastError != nil || !sync.conflictSummaries.isEmpty || !sync.boardConflicts.isEmpty {
             return "settings.data.rowStatus.attention"
         }
         return sync.isConfigured ? "settings.data.rowStatus.on" : "settings.data.rowStatus.off"

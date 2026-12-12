@@ -280,6 +280,14 @@ struct DataSettingsView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
+            Text(MainWorkspacePage.copy(
+                "同步自选、账本和做 T 记录（含锁价与费率）。分组和显示顺序仅保存在本机。请保持两台 Mac 使用新版。",
+                "Syncs watchlists, the ledger, and intraday-T records (with locked prices and fees). Groups and display order stay on this Mac only. Keep both Macs on the current version."
+            ))
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+
             if let folderPath = sync.selectedFolderPath {
                 Text(folderPath)
                     .font(.system(size: 10, design: .monospaced))
@@ -292,7 +300,7 @@ struct DataSettingsView: View {
             Text(syncStatusText(sync))
                 .font(.caption)
                 .foregroundStyle(sync.lastError == nil
-                    ? (sync.conflictSummaries.isEmpty ? Color.secondary : Color.orange)
+                    ? (sync.conflictSummaries.isEmpty && sync.boardConflicts.isEmpty ? Color.secondary : Color.orange)
                     : Color.orange)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -322,6 +330,12 @@ struct DataSettingsView: View {
                     sync.syncNow()
                 }
                 .disabled(!sync.isConfigured || sync.isSyncing)
+            }
+
+            ForEach(sync.boardConflicts) { conflict in
+                IntradayTSyncConflictCard(conflict: conflict, isWorking: sync.isSyncing) { useRemote in
+                    sync.resolveBoardConflict(conflict, useRemote: useRemote)
+                }
             }
 
             ForEach(sync.conflictSummaries) { conflict in
@@ -358,6 +372,10 @@ struct DataSettingsView: View {
 
     private func syncStatusText(_ sync: FolderSyncController) -> String {
         if sync.lastError != nil { return PulseLocalization.localizedString("sync.status.error") }
+        if !sync.boardConflicts.isEmpty {
+            let count = sync.boardConflicts.count
+            return MainWorkspacePage.copy("有 \(count) 项做 T 冲突，请核对后选择。", "Review intraday-T conflicts (\(count)) below.")
+        }
         if !sync.conflictSummaries.isEmpty {
             return PulseLocalization.localizedString("sync.status.conflicts", sync.conflictSummaries.count)
         }
@@ -762,5 +780,68 @@ struct DataSettingsView: View {
             PulseLocalization.currentLanguageIdentifier.hasPrefix("zh")
                 ? "仓位分账的数量、来源或历史记录无效，请检查导入文件。" : "Invalid position allocation quantity, source, or history in the import."
         }
+    }
+}
+
+/// Choose an entire record explicitly. Invalidate the selection if either side changes.
+struct IntradayTSyncConflictCard: View {
+    let conflict: FolderSyncController.BoardConflict
+    let isWorking: Bool
+    let onResolve: (Bool) -> Void
+
+    /// `nil` until the person picks a side: nothing is preselected, so the
+    /// confirm button cannot apply a version nobody chose.
+    @State private var useRemote: Bool?
+
+    private var peerLabel: String { String(conflict.peerID.prefix(8)) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(MainWorkspacePage.copy("做 T 冲突", "Intraday-T conflict") + " · " + peerLabel)
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+
+            option(title: MainWorkspacePage.copy("本机", "Local"), detail: conflict.item.local, remote: false)
+            option(title: MainWorkspacePage.copy("另一台 Mac", "Other Mac"), detail: conflict.item.remote, remote: true)
+
+            Button(MainWorkspacePage.copy("确认采用", "Use selected")) {
+                guard let choice = useRemote else { return }
+                onResolve(choice)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(useRemote == nil || isWorking)
+        }
+        .disabled(isWorking)
+        .onChange(of: conflict.item) { _, _ in useRemote = nil }
+        .onChange(of: conflict.id) { _, _ in useRemote = nil }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+    }
+
+    private func option(title: String, detail: String, remote: Bool) -> some View {
+        let selected = useRemote == remote
+        return Button {
+            useRemote = remote
+        } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                Label(title, systemImage: selected ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(selected ? Color.accentColor : .secondary)
+                Text(detail)
+                    .monospacedDigit()
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .font(.caption)
+            .padding(6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(selected ? Color.accentColor.opacity(0.13) : Color.primary.opacity(0.045),
+                        in: RoundedRectangle(cornerRadius: 5))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

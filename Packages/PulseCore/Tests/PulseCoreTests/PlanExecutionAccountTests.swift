@@ -146,7 +146,7 @@ struct PlanExecutionAccountTests {
         // 1. The plan itself.
         let live = WatchlistArchive(lists: [.init(name: "Core", entries: [entry([plan(account: .financing)])])])
         #expect(live.version == 16)
-        #expect(WatchlistSyncWireCodec.currentVersion == 18)
+        #expect(WatchlistSyncWireCodec.currentVersion == 19)
 
         // 2. An edit that clears the live default appends the configuration that
         //    had it as a revision; the plan alone would show nothing.

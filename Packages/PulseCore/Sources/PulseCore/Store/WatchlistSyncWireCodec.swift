@@ -15,10 +15,12 @@ import Foundation
 /// selected for a buy on its transaction; version 16 identifies the source account
 /// of a cross-account plan fill; version 17 ties a sell plan to one existing
 /// position card; version 18 adds the account a plan intends to execute in.
+/// Version 19 carries an optional Mac folder-sync board alongside the ledger.
 /// Encoders keep older versions when the newer fields are absent.
 public enum WatchlistSyncWireCodec {
     public static let formatIdentifier = "pulse.device-sync"
-    public static let currentVersion = 18
+    public static let currentVersion = 19
+    private static let boardVersion = 19
     private static let reviewVersion = 4
     private static let tradingMetadataVersion = 5
     private static let allocationVersion = 6
@@ -53,19 +55,22 @@ public enum WatchlistSyncWireCodec {
         public let deviceID: String
         public let updatedAt: Date
         public let snapshot: WatchlistSyncSnapshot
+        public let intradayBoard: Data?
 
         fileprivate init(
             format: String,
             version: Int,
             deviceID: String,
             updatedAt: Date,
-            snapshot: WatchlistSyncSnapshot
+            snapshot: WatchlistSyncSnapshot,
+            intradayBoard: Data? = nil
         ) {
             self.format = format
             self.version = version
             self.deviceID = deviceID
             self.updatedAt = updatedAt
             self.snapshot = snapshot
+            self.intradayBoard = intradayBoard
         }
     }
 
@@ -104,6 +109,7 @@ public enum WatchlistSyncWireCodec {
         var deviceID: String
         var updatedAt: Date
         var snapshot: WatchlistSyncSnapshot
+        var intradayBoard: Data?
     }
 
     /// Older data stays on its previous version; position allocations and
@@ -115,8 +121,10 @@ public enum WatchlistSyncWireCodec {
     public static func encode(
         deviceID: String,
         updatedAt: Date = .now,
-        snapshot: WatchlistSyncSnapshot
+        snapshot: WatchlistSyncSnapshot,
+        intradayBoard: Data? = nil
     ) throws -> Data {
+        guard intradayBoard?.isEmpty != true else { throw CodecError.invalidEnvelope }
         let allTransactions = snapshot.items.flatMap(\.transactions)
             + snapshot.retainedHistoryItems.flatMap(\.transactions)
         let allItems = snapshot.items + snapshot.retainedHistoryItems
@@ -206,10 +214,11 @@ public enum WatchlistSyncWireCodec {
             : 3
         let file = File(
             format: formatIdentifier,
-            version: version,
+            version: intradayBoard == nil ? version : boardVersion,
             deviceID: deviceID,
             updatedAt: updatedAt,
-            snapshot: snapshot
+            snapshot: snapshot,
+            intradayBoard: intradayBoard
         )
         try validate(file)
 
@@ -221,7 +230,8 @@ public enum WatchlistSyncWireCodec {
             version: file.version,
             deviceID: file.deviceID,
             updatedAt: file.updatedAt,
-            snapshot: file.snapshot
+            snapshot: file.snapshot,
+            intradayBoard: file.intradayBoard
         ))
     }
 
@@ -250,6 +260,8 @@ public enum WatchlistSyncWireCodec {
         guard payload.format == formatIdentifier, payload.version == header.version else {
             throw CodecError.invalidEnvelope
         }
+        guard (payload.version >= boardVersion) == (payload.intradayBoard != nil),
+              payload.intradayBoard?.isEmpty != true else { throw CodecError.invalidEnvelope }
         if let expectedDeviceID, payload.deviceID != expectedDeviceID {
             throw CodecError.unexpectedDeviceID
         }
@@ -259,7 +271,8 @@ public enum WatchlistSyncWireCodec {
             version: payload.version,
             deviceID: payload.deviceID,
             updatedAt: payload.updatedAt,
-            snapshot: payload.snapshot
+            snapshot: payload.snapshot,
+            intradayBoard: payload.intradayBoard
         )
         try validate(file)
         return file

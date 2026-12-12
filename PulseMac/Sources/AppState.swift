@@ -135,7 +135,6 @@ final class AppState {
         // make every install look like an upgrade to the fresh-install check.
         let onboarding = OnboardingState(defaults: storeDefaults)
         let watchlist = WatchlistStore(defaults: storeDefaults)
-        let folderSync = FolderSyncController(store: watchlist, defaults: storeDefaults)
         let market = MarketStore()
         let sectorLimits = SectorLimitSettings(defaults: storeDefaults)
         // Image-rendering self-tests do not need live credentials. Skipping Keychain access
@@ -167,6 +166,7 @@ final class AppState {
         self.sharedWatchlist = sharedWatchlist
         let intradayT = IntradayTBoardStore(defaults: storeDefaults, watchlist: watchlist, shared: sharedWatchlist)
         self.intradayT = intradayT
+        let folderSync = FolderSyncController(store: watchlist, board: intradayT, defaults: storeDefaults)
         self.folderSync = folderSync
         self.cloudSyncDefaults = storeDefaults
         self.cloudSyncRequested = storeDefaults.bool(forKey: "pulse.cloudSync.enabled")
@@ -188,7 +188,7 @@ final class AppState {
             isAvailable: (!isOfflinePreview || isMainWindowDemo)
                 && !CommandLine.arguments.contains { $0.contains("selftest") }
         ) { snapshot in
-            guard !folderSync.isSyncing, folderSync.conflictSummaries.isEmpty else {
+            guard !folderSync.isSyncing, folderSync.conflictSummaries.isEmpty, folderSync.boardConflicts.isEmpty else {
                 throw NSError(domain: "PulseBackup", code: 1, userInfo: [
                     NSLocalizedDescriptionKey: "请等待同步完成并处理同步冲突后再恢复备份。"
                 ])

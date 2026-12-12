@@ -6,6 +6,7 @@ import SwiftUI
 @MainActor
 enum IntradayTBoardSelfTest {
     static func run() throws {
+        try verifySync()
         try verifyMixedFees()
         let state = AppState()
         let board = state.intradayT
@@ -326,6 +327,207 @@ enum IntradayTBoardSelfTest {
         try expect(state.selectBrokerageAccount(original), "return to the original demo account with the menu closed")
         try expect(!board.isAdding && board.addSymbol == nil && board.pickedIDs.isEmpty && board.expandedID == nil,
                    "switching accounts clears the previous draft and selection")
+    }
+
+    /// Exercise the actual coordinated file path using two disposable Mac profiles.
+    static func verifyFolder() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let bookmark = try folder.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
+        let names = ["a", "b"].map { "fff.t.folder.\($0).\(UUID())" }
+        let domains = try names.map { try require(UserDefaults(suiteName: $0), "folder profile") }
+        defer { for (profile, name) in zip(domains, names) { profile.removePersistentDomain(forName: name) } }
+        let profiles = domains.map { defaults in
+            defaults.set(bookmark, forKey: "pulse.folderSync.bookmark.v1")
+            let store = WatchlistStore(defaults: defaults)
+            let board = IntradayTBoardStore(defaults: defaults, watchlist: store,
+                                           shared: SharedWatchlist(store: store, defaults: defaults))
+            return (store, board, FolderSyncController(store: store, board: board, defaults: defaults))
+        }
+        let (ledgerA, a, syncA) = profiles[0], (ledgerB, b, syncB) = profiles[1]
+        // New installations have different default group UUIDs. Start with
+        // identical ledgers so any change below is attributable to the board.
+        _ = ledgerB.applySyncSnapshot(ledgerA.syncSnapshot())
+        let before = [ledgerA.syncSnapshot(), ledgerB.syncSnapshot()]
+        try expect(before[0] == before[1], "identical ledger fixtures")
+        func waitForSync(_ controller: FolderSyncController) async throws {
+            for _ in 0..<200 where controller.isSyncing { try await Task.sleep(for: .milliseconds(25)) }
+            try expect(!controller.isSyncing && controller.lastError == nil,
+                       controller.lastError ?? "folder sync timed out")
+        }
+        let symbol = SymbolID(market: .sh, code: "600002")
+        try a.add(account: .unassigned, symbol: symbol, direction: .forward, firstPrice: 10, quantity: 100,
+                  date: .now, searchResult: SymbolInfo(symbol: symbol, name: "Fixture", type: .equity))
+        let id = try require(a.scrollTargetID, "fixture")
+        syncA.syncNow()
+        try await waitForSync(syncA)
+        syncB.syncNow()
+        try await waitForSync(syncB)
+        try expect(b.records(for: .unassigned).first?.id == id, "second Mac reads the first Mac's file")
+        syncA.syncNow()
+        try await waitForSync(syncA)
+        try expect(before == [ledgerA.syncSnapshot(), ledgerB.syncSnapshot()], "identical ledger baseline")
+        try b.setEstimateLock(for: id, price: 12)
+        // Let the debounce publish this board-only edit, without a manual sync on B.
+        try await Task.sleep(for: .seconds(2))
+        try await waitForSync(syncB)
+        syncA.syncNow()
+        try await waitForSync(syncA)
+        try expect(a.records(for: .unassigned).first?.lockedPrice == 12, "lock returns via unchanged ledger")
+        try expect(before == [ledgerA.syncSnapshot(), ledgerB.syncSnapshot()], "no ledger change")
+        func correctLock(_ board: IntradayTBoardStore, to price: Decimal) throws {
+            let current = try require(board.records(for: .unassigned).first, "locked fixture")
+            var draft = current
+            draft.lockedPrice = price
+            try board.edit(draft, expected: current)
+        }
+        try correctLock(a, to: 13)
+        try correctLock(b, to: 14)
+        syncA.syncNow()
+        try await waitForSync(syncA)
+        syncB.syncNow()
+        try await waitForSync(syncB)
+        let conflict = try require(syncB.boardConflicts.first, "both versions require confirmation")
+        syncB.resolveBoardConflict(conflict, useRemote: false)
+        try await waitForSync(syncB)
+        syncA.syncNow()
+        try await waitForSync(syncA)
+        try expect(syncB.boardConflicts.isEmpty && a.records(for: .unassigned).first?.lockedPrice == 14,
+                   "confirmed resolution reaches peer")
+        try a.remove(id)
+        syncA.syncNow()
+        try await waitForSync(syncA)
+        syncB.syncNow()
+        try await waitForSync(syncB)
+        try expect(b.records(for: .unassigned).isEmpty, "deletion crosses folder")
+    }
+
+    private static func verifyClocks() throws {
+        let a = UUID().uuidString.lowercased(), b = UUID().uuidString.lowercased()
+        let left = try IntradayTSyncClock().advanced(by: a)
+        let right = try IntradayTSyncClock().advanced(by: b)
+        let both = left.merged(with: right)
+        try expect(left.relation(to: right) == .concurrent && both == right.merged(with: left), "parallel updates")
+        try expect(both.relation(to: left) == .after && right.relation(to: both) == .before, "merged clock")
+        try expect(both.relation(to: both) == .equal && both.merged(with: both) == both, "idempotent clock")
+        let decoded = try JSONDecoder().decode(IntradayTSyncClock.self, from: JSONEncoder().encode(both))
+        try expect(decoded == both && decoded.isValid, "persisted clock")
+        for invalid in [[:], [a: 0], [a: UInt64.max], ["bad": 1]] {
+            try expect(!IntradayTSyncClock(counters: invalid).isValid, "reject malformed clock")
+        }
+        do {
+            _ = try IntradayTSyncClock(counters: [a: UInt64.max - 1]).advanced(by: a)
+            throw Check.failed("counter overflow")
+        } catch IntradayTSyncClock.ValidationError.overflow {}
+    }
+
+    private static func verifySync() throws {
+        try verifyClocks()
+        let suites = (0..<3).map { _ in "fff.t.sync.\(UUID())" }
+        let domains = try suites.map { try require(UserDefaults(suiteName: $0), "sync profile") }
+        defer { for (domain, name) in zip(domains, suites) { domain.removePersistentDomain(forName: name) } }
+        let stores = domains.map { WatchlistStore(defaults: $0) }
+        func make(_ index: Int) -> IntradayTBoardStore {
+            IntradayTBoardStore(defaults: domains[index], watchlist: stores[index],
+                shared: SharedWatchlist(store: stores[index], defaults: domains[index]))
+        }
+        let a = make(0), b = make(1), c = make(2)
+        let symbol = SymbolID(market: .sh, code: "600002")
+        let info = SymbolInfo(symbol: symbol, name: "同步测试", type: .equity)
+        let account = BrokerageAccountID.unassigned
+        let ledger = stores.map { $0.syncSnapshot() }
+        var notifications = 0
+        a.onLocalSyncChange = { notifications += 1 }
+        func add(_ board: IntradayTBoardStore, _ price: Decimal) throws -> UUID {
+            try board.add(account: account, symbol: symbol, direction: .forward, firstPrice: price,
+                          quantity: 100, date: .now, searchResult: info)
+            return try require(board.scrollTargetID, "sync fixture id")
+        }
+        let id = try add(a, 10)
+        let first = try a.syncData()
+        var legacy = try require(JSONSerialization.jsonObject(with: first) as? [String: Any], "legacy fixture")
+        legacy.removeValue(forKey: "revisions")
+        let legacyData = try JSONSerialization.data(withJSONObject: legacy)
+        let key = "pulse.intradayTBoard.v1"
+        domains[2].set(legacyData, forKey: key)
+        let copy = make(2)
+        let migrated = try copy.mergeSyncData(make(2).syncData())
+        try expect(!migrated.changed && migrated.conflicts.isEmpty && copy.records(for: account).count == 1,
+                   "two copies of the same pre-sync board match")
+        domains[2].removeObject(forKey: key)
+        try expect(notifications == 1, "board-only commit schedules sync")
+        _ = try b.mergeSyncData(first)
+        let replay = try b.mergeSyncData(first)
+        try expect(!replay.changed && b.records(for: account).count == 1, "replay cannot duplicate a row")
+        try a.setEstimateLock(for: id, price: 11)
+        let other = try add(b, 20)
+        try b.setFees(.reference(for: .stock), account: account, kind: .stock)
+        _ = try b.mergeSyncData(a.syncData())
+        _ = try a.mergeSyncData(b.syncData())
+        try expect(notifications == 2 && a.records(for: account) == b.records(for: account)
+            && a.records(for: account).count == 2 && a.fees(for: account, kind: .stock) != nil, "merge independent changes")
+        let beforeDelete = try a.syncData()
+        try a.remove(id)
+        _ = try b.mergeSyncData(a.syncData())
+        _ = try c.mergeSyncData(b.syncData())
+        _ = try c.mergeSyncData(beforeDelete)
+        try expect(make(2).records(for: account).map(\.id) == [other], "stale file cannot resurrect deletion after restart")
+        try a.setEstimateLock(for: other, price: 21)
+        try b.setEstimateLock(for: other, price: 22)
+        let conflict = try require(a.mergeSyncData(b.syncData()).conflicts.first, "simultaneous locks require review")
+        try expect(a.records(for: account).first?.lockedPrice == 21, "no silent overwrite")
+        if CommandLine.arguments.contains("--export-render-base64") {
+            try renderConflict(conflict)
+        }
+        let resolved = try a.mergeSyncData(b.syncData(), resolving: (conflict, true))
+        _ = try b.mergeSyncData(a.syncData())
+        try expect(resolved.conflicts.isEmpty && a.records(for: account) == b.records(for: account)
+                   && a.records(for: account).first?.lockedPrice == 22, "chosen lock converges")
+        try b.remove(other)
+        try a.setEstimateLock(for: other, price: nil)
+        let deletion = try require(a.mergeSyncData(b.syncData()).conflicts.first, "delete versus edit")
+        try a.setEstimateLock(for: other, price: 24)
+        do {
+            _ = try a.mergeSyncData(b.syncData(), resolving: (deletion, true))
+            throw Check.failed("stale resolution")
+        } catch IntradayTBoardStore.Failure.missingRecord {}
+        let refreshed = try require(a.mergeSyncData(b.syncData()).conflicts.first, "refresh after edit")
+        _ = try a.mergeSyncData(b.syncData(), resolving: (refreshed, false))
+        _ = try b.mergeSyncData(a.syncData())
+        try expect(b.records(for: account).first?.lockedPrice == 24, "local resolution supersedes delete")
+        let original = try a.backupData()
+        do {
+            _ = try a.mergeSyncData(Data("{}".utf8))
+            throw Check.failed("accepted malformed peer")
+        } catch is DecodingError {}
+        let after = try a.backupData()
+        try expect(original == after && stores.map { $0.syncSnapshot() } == ledger, "merges preserve ledger and reject corrupt rows")
+        let order = a.records(for: account).map(\.id)
+        try a.remove(other)
+        try a.prepareRestore(original).apply()
+        _ = try b.mergeSyncData(a.syncData())
+        try expect(b.records(for: account).map(\.id) == order, "explicit restore is a fresh edit")
+        print("PULSE_T_SYNC_SELFTEST passed")
+    }
+
+    private static func renderConflict(_ conflict: IntradayTBoardStore.SyncConflict) throws {
+        let card = IntradayTSyncConflictCard(conflict: .init(peerID: "fixture-id", item: conflict), isWorking: false) { _ in }
+        let view = NSHostingView(rootView: card.padding(10).frame(width: 310, height: 300)
+            .background(Color(nsColor: .windowBackgroundColor)))
+        view.frame = NSRect(x: 0, y: 0, width: 310, height: 300)
+        let window = NSWindow(contentRect: view.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        window.setFrameOrigin(NSPoint(x: -20_000, y: -20_000))
+        window.orderBack(nil)
+        defer { window.orderOut(nil) }
+        settle(view)
+        for style in [NSAppearance.Name.aqua, .darkAqua] {
+            window.appearance = NSAppearance(named: style)
+            settle(view)
+            try capture(view, name: style == .aqua ? "t-sync-conflict-light.png" : "t-sync-conflict-dark.png")
+        }
     }
 
     private static func verifyMixedFees() throws {

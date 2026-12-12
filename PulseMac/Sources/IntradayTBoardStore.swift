@@ -102,7 +102,8 @@ final class IntradayTBoardStore {
         var security: IntradayTSecurity
     }
 
-    private struct Archive: Codable {
+    private struct Archive: Codable, Equatable {
+        var revisions: Revisions?
         var records: [IntradayTRecord] = []
         var fees: [FeeKey: IntradayTFees] = [:]
         var displayOrders: [BrokerageAccountID: [UUID]]?
@@ -126,6 +127,7 @@ final class IntradayTBoardStore {
     private let defaults: UserDefaults
     private let watchlist: WatchlistStore
     private let shared: SharedWatchlist
+    @ObservationIgnored var onLocalSyncChange: (() -> Void)?
     private var archive: Archive
     private var openGrouping: IntradayTGrouping
     private var completedGrouping: IntradayTGrouping
@@ -154,7 +156,7 @@ final class IntradayTBoardStore {
         openGrouping = defaults.string(forKey: Self.openGroupingKey).flatMap(IntradayTGrouping.init(rawValue:)) ?? .none
         completedGrouping = defaults.string(forKey: Self.completedGroupingKey).flatMap(IntradayTGrouping.init(rawValue:)) ?? .none
         if let data = defaults.data(forKey: Self.key) {
-            let decoded = try? JSONDecoder().decode(Archive.self, from: data)
+            let decoded = try? Self.validatedBoard(data)
             archive = decoded ?? Archive()
             archiveIsUnreadable = decoded == nil
         } else {
@@ -429,8 +431,10 @@ final class IntradayTBoardStore {
 
     private func save(_ next: Archive) throws {
         guard !archiveIsUnreadable else { throw Failure.unreadableArchive }
-        defaults.set(try JSONEncoder().encode(next), forKey: Self.key)
-        archive = next
+        let updated = try localRevision(next)
+        defaults.set(try JSONEncoder().encode(updated), forKey: Self.key)
+        archive = updated
+        onLocalSyncChange?()
     }
 
     private func transactions(for record: IntradayTRecord) -> [PositionTransaction] {
@@ -689,14 +693,21 @@ extension IntradayTBoardStore {
     func backupData() throws -> Data {
         guard !archiveIsUnreadable else { throw Failure.unreadableArchive }
         let data = try defaults.data(forKey: Self.key) ?? JSONEncoder().encode(archive)
-        _ = try validatedBoard(data)
+        _ = try Self.validatedBoard(data)
         return data
     }
 
-    private func validatedBoard(_ data: Data) throws -> Archive {
+    private static func validatedBoard(_ data: Data) throws -> Archive {
         let value = try JSONDecoder().decode(Archive.self, from: data)
         guard Set(value.records.map(\.id)).count == value.records.count,
               value.fees.values.allSatisfy(\.isValid) else { throw Failure.unreadableArchive }
+        if let revisions = value.revisions {
+            guard Set(revisions.sequence.keys) == Set(revisions.rows.keys),
+                  revisions.sequence.values.allSatisfy({ $0 > 0 && $0 < UInt64.max }),
+                  revisions.rows.values.allSatisfy(\.isValid), revisions.fees.values.allSatisfy(\.isValid),
+                  value.records.allSatisfy({ revisions.rows[$0.id] != nil }),
+                  value.fees.keys.allSatisfy({ revisions.fees[$0] != nil }) else { throw Failure.unreadableArchive }
+        }
         for row in value.records {
             guard row.symbol.market.isChinaA, row.symbol.indexID == nil, row.symbol.sectorIndex == nil,
                   row.symbol.code.utf8.count == 6, row.symbol.code.utf8.allSatisfy({ (48...57).contains($0) }),
@@ -724,13 +735,187 @@ extension IntradayTBoardStore {
 
     /// Finish decoding before the ledger is touched. Links are re-evaluated against the restored ledger.
     func prepareRestore(_ data: Data) throws -> (count: Int, apply: () -> Void) {
-        let restored = try validatedBoard(data)
+        let restored = try localRevision(Self.validatedBoard(data), restoring: true)
+        let encoded = try JSONEncoder().encode(restored)
         return (restored.records.count, {
-            self.defaults.set(data, forKey: Self.key)
+            self.defaults.set(encoded, forKey: Self.key)
             self.archive = restored
             self.resetSelection()
             self.recordedFillNotice = nil
             self.draftExitPrices.removeAll()
+            self.onLocalSyncChange?()
         })
+    }
+
+    // Per-record clocks make a missing peer file different from an explicit deletion.
+    // Legacy copies of the same row start at the same revision on both Macs.
+    private struct Revisions: Codable, Equatable {
+        var rows: [UUID: IntradayTSyncClock] = [:]
+        var fees: [FeeKey: IntradayTSyncClock] = [:]
+        var sequence: [UUID: UInt64] = [:]
+    }
+
+    private var writerID: String {
+        let key = "pulse.intradayTBoard.writer.v1"
+        if let id = defaults.string(forKey: key), IntradayTSyncClock.isCanonicalDeviceID(id) { return id }
+        let id = UUID().uuidString.lowercased()
+        defaults.set(id, forKey: key)
+        return id
+    }
+
+    private func versioned(_ input: Archive) throws -> Archive {
+        var result = input
+        if result.revisions == nil {
+            var revisions = Revisions()
+            // A fixed seed denotes an unversioned archive, never a new device.
+            let seed = try IntradayTSyncClock().advanced(by: "00000000-0000-0000-0000-000000000000")
+            for (index, record) in result.records.enumerated() {
+                revisions.rows[record.id] = seed
+                revisions.sequence[record.id] = UInt64(index + 1)
+            }
+            for key in result.fees.keys { revisions.fees[key] = seed }
+            result.revisions = revisions
+        }
+        return result
+    }
+
+    private func localRevision(_ next: Archive, restoring: Bool = false) throws -> Archive {
+        var value = next
+        guard var revisions = try versioned(archive).revisions else { throw Failure.unreadableArchive }
+        // Restoring a backup must also remember deletions and changes observed by
+        // its writer. Otherwise a stale peer could undo the restore on first sync.
+        if restoring, let backup = next.revisions {
+            revisions.rows.merge(backup.rows) { $0.merged(with: $1) }
+            revisions.fees.merge(backup.fees) { $0.merged(with: $1) }
+            revisions.sequence.merge(backup.sequence, uniquingKeysWith: min)
+        }
+        let previous = Dictionary(uniqueKeysWithValues: archive.records.map { ($0.id, $0) })
+        let current = Dictionary(uniqueKeysWithValues: next.records.map { ($0.id, $0) })
+        for id in Set(previous.keys).union(current.keys) where previous[id] != current[id] {
+            revisions.rows[id] = try (revisions.rows[id] ?? .init()).advanced(by: writerID)
+        }
+        var highest = revisions.sequence.values.max() ?? 0
+        for row in next.records where revisions.sequence[row.id] == nil {
+            guard highest < UInt64.max - 1 else { throw Failure.unreadableArchive }
+            highest += 1
+            revisions.sequence[row.id] = highest
+        }
+        for key in Set(archive.fees.keys).union(next.fees.keys) where archive.fees[key] != next.fees[key] {
+            revisions.fees[key] = try (revisions.fees[key] ?? .init()).advanced(by: writerID)
+        }
+        value.revisions = revisions
+        return value
+    }
+
+    /// View preferences and drag order stay local. Only the stable allocation order travels.
+    func syncData() throws -> Data {
+        guard !archiveIsUnreadable else { throw Failure.unreadableArchive }
+        var value = try versioned(archive)
+        value.displayOrders = nil
+        let data = try JSONEncoder().encode(value)
+        _ = try Self.validatedBoard(data)
+        return data
+    }
+
+    struct SyncConflict: Identifiable, Equatable {
+        let id: String
+        let local: String
+        let remote: String
+        fileprivate let left: IntradayTSyncClock
+        fileprivate let right: IntradayTSyncClock
+    }
+
+    private func describe(_ row: IntradayTRecord?) -> String {
+        guard let row else { return MainWorkspacePage.copy("已删除", "Deleted") }
+        let direction = row.direction == .forward ? MainWorkspacePage.copy("正 T", "Buy first") : MainWorkspacePage.copy("倒 T", "Sell first")
+        let price = row.lockedPrice.map { MainWorkspacePage.copy(" · 锁价 ", " · Locked ") + "\($0)" } ?? ""
+        let date = row.date.formatted(date: .abbreviated, time: .shortened)
+        var detail = "\(AccountIdentity.title(row.account)) · \(row.displayName ?? "") \(row.symbol.displayCode) · \(direction)\n\(date) · \(row.firstPrice) × \(row.quantity)\(price)"
+        if let target = row.targetPrice { detail += MainWorkspacePage.copy(" 目标价 ", " Target ") + "\(target)" }
+        if let net = row.targetNet { detail += MainWorkspacePage.copy(" 目标净额 ", " Net ") + "\(net)" }
+        if let first = row.firstFillID { detail += "\n" + String(first.uuidString.prefix(8)) }
+        for fill in row.secondFills { detail += " · \(fill.fillID.uuidString.prefix(8)) × \(fill.quantity)" }
+        return detail
+    }
+
+    /// When resolving, require the exact pair the user reviewed, even if both
+    /// prices happen to match after an intervening edit.
+    func mergeSyncData(_ data: Data, resolving choice: (conflict: SyncConflict, useRemote: Bool)? = nil)
+        throws -> (changed: Bool, conflicts: [SyncConflict]) {
+        guard !archiveIsUnreadable else { throw Failure.unreadableArchive }
+        let peer = try Self.validatedBoard(data)
+        guard let incoming = peer.revisions else { throw Failure.unreadableArchive }
+        let current = try versioned(archive)
+        guard var revisions = current.revisions else { throw Failure.unreadableArchive }
+        var conflicts: [SyncConflict] = []
+        var resolved = false
+        func merge<Value: Equatable>(_ local: Value?, _ remote: Value?, _ left: IntradayTSyncClock?,
+                                     _ right: IntradayTSyncClock, id: String, describe: (Value?) -> String)
+            throws -> (Value?, IntradayTSyncClock) {
+            guard let left else { return (remote, right) }
+            switch left.relation(to: right) {
+            case .before: return (remote, right)
+            case .after: return (local, left)
+            case .equal, .concurrent:
+                let joined = left.merged(with: right)
+                if local == remote { return (local, joined) }
+                let conflict = SyncConflict(id: id, local: describe(local), remote: describe(remote), left: left, right: right)
+                if let choice, choice.conflict == conflict {
+                    resolved = true
+                    return (choice.useRemote ? remote : local, try joined.advanced(by: writerID))
+                }
+                conflicts.append(conflict)
+                return (local, left)
+            }
+        }
+        var rows = Dictionary(uniqueKeysWithValues: current.records.map { ($0.id, $0) })
+        let other = Dictionary(uniqueKeysWithValues: peer.records.map { ($0.id, $0) })
+        var next = current
+        for (id, clock) in incoming.rows {
+            let result = try merge(rows[id], other[id], revisions.rows[id], clock, id: id.uuidString, describe: describe)
+            rows[id] = result.0
+            revisions.rows[id] = result.1
+            if let order = incoming.sequence[id] { revisions.sequence[id] = min(order, revisions.sequence[id] ?? order) }
+        }
+        for (key, clock) in incoming.fees {
+            let label = AccountIdentity.title(key.account) + " · " + key.security.rawValue
+            let result = try merge(current.fees[key], peer.fees[key], revisions.fees[key], clock,
+                                   id: key.account.rawValue + "/" + key.security.rawValue) { fees in
+                guard let fees else { return label + MainWorkspacePage.copy(" · 参考费率", " · Reference fees") }
+                return label + "\n" + MainWorkspacePage.copy("佣金 / 最低 / 印花税 / 过户费", "Commission / minimum / tax / transfer")
+                    + "\n\(fees.commissionRate) / \(fees.minimumCommission) / \(fees.sellTaxRate) / \(fees.transferRate)"
+            }
+            next.fees[key] = result.0
+            revisions.fees[key] = result.1
+        }
+        if choice != nil && !resolved { throw Failure.missingRecord }
+        next.revisions = revisions
+        next.records = rows.values.sorted {
+            let lhs = revisions.sequence[$0.id] ?? 0, rhs = revisions.sequence[$1.id] ?? 0
+            return lhs == rhs ? $0.id.uuidString < $1.id.uuidString : lhs < rhs
+        }
+        if let orders = next.displayOrders {
+            for (account, ids) in orders {
+                next.displayOrders?[account] = ids.filter { rows[$0]?.account == account }
+            }
+        }
+        guard next != current else { return (false, conflicts) }
+        let encoded = try JSONEncoder().encode(next)
+        _ = try Self.validatedBoard(encoded)
+        // Keep one local rollback point for merges that actually change row data.
+        if next.records != archive.records || next.fees != archive.fees {
+            defaults.set(try backupData(), forKey: "pulse.intradayTBoard.beforeSync.v1")
+        }
+        for row in archive.records where rows[row.id] != row {
+            draftExitPrices.removeValue(forKey: row.id)
+            if rows[row.id] == nil {
+                pickedIDs.remove(row.id)
+                if expandedID == row.id { expandedID = nil }
+                if editingID == row.id { editingID = nil }
+            }
+        }
+        defaults.set(encoded, forKey: Self.key)
+        archive = next
+        return (true, conflicts)
     }
 }
