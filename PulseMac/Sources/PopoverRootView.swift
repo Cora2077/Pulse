@@ -114,7 +114,7 @@ struct PopoverRootView: View {
     private static let minListHeight: CGFloat = 220
     private static let maxHeight: CGFloat = 600
     private static let searchHeight: CGFloat = 480
-    private static let listChromeHeight: CGFloat = 110
+    private static let listChromeHeight: CGFloat = 143
     /// The brand-and-actions row plus the stack spacing below it.
     private static let headerRowHeight: CGFloat = 33
     private static let listRowHeight: CGFloat = 48
@@ -585,7 +585,7 @@ struct PopoverRootView: View {
     /// so the list page there is exactly that row shorter.
     private var listChromeHeight: CGFloat {
         let base = host == .pinnedWindow ? Self.listChromeHeight - Self.headerRowHeight : Self.listChromeHeight
-        return base + (appState.showsUSWatchlistSessionControls ? WatchlistView.usSessionBarHeight : 0)
+        return base + (appState.showsMenuSessionControls ? WatchlistView.usSessionBarHeight : 0)
     }
 
     private func previousRoute(for route: PopoverRoute) -> PopoverRoute? {
@@ -658,8 +658,8 @@ struct PopoverRootView: View {
             // The search panel needs room for results/recents regardless of list size.
             if searchSession.isActive { return Self.searchHeight }
             if appState.intradayT.isVisible { return Self.maxHeight }
-            let content = listChromeHeight + CGFloat(appState.sharedWatchlist.items.count) * Self.listRowHeight
-            let minimum = appState.sharedWatchlist.items.isEmpty ? Self.minHeight : Self.minListHeight
+            let content = listChromeHeight + CGFloat(appState.menuQuoteItems.count) * Self.listRowHeight
+            let minimum = appState.menuQuoteItems.isEmpty ? Self.minHeight : Self.minListHeight
             return min(max(content, minimum), Self.maxHeight)
         case .detail(let symbol, _):
             return detailHeight(for: symbol)

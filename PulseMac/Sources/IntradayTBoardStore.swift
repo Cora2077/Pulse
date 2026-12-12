@@ -232,7 +232,8 @@ final class IntradayTBoardStore {
     }
 
     func candidates(for account: BrokerageAccountID) -> [WatchItem] {
-        let held = watchlist.brokeragePortfolio(for: account).items
+        let portfolio = watchlist.brokeragePortfolio(for: account)
+        let held = portfolio.items + portfolio.retainedHistoryItems.filter(\.hasPosition)
         var seen: Set<SymbolID> = []
         return (held + shared.allItems).filter { security(for: $0) != nil && seen.insert($0.symbol).inserted }
     }
@@ -271,18 +272,30 @@ final class IntradayTBoardStore {
         draftSearchSelection = nil
     }
 
+    func openRecords(for account: BrokerageAccountID) -> [IntradayTRecord] {
+        records(for: account).filter { record in
+            // Even a fully paired record stays open if its linked fills need review.
+            if !record.hasLinkedFills { return record.lockedPrice == nil }
+            if record.lockedPrice == nil && record.secondFills.isEmpty { return true }
+            return !snapshot(for: record, quote: nil, now: .now).isCompleted(record)
+        }
+    }
+
+    func resetSelection() {
+        expandedID = nil
+        editingID = nil
+        scrollTargetID = nil
+        pickedIDs.removeAll()
+        cancelAdding()
+    }
+
     func open(_ symbol: SymbolID, account: BrokerageAccountID) {
+        resetSelection()
         isVisible = true
         showsCompleted = false
-        editingID = nil
-        if let record = records(for: account).first(where: {
-            $0.symbol == symbol && $0.lockedPrice == nil && $0.secondFills.reduce(0, { $0 + $1.quantity }) < $0.quantity
-        }) {
+        if let record = openRecords(for: account).first(where: { $0.symbol == symbol }) {
             expandedID = record.id
-            cancelAdding()
-        } else {
-            expandedID = nil
-            cancelAdding()
+        } else if !archiveIsUnreadable {
             addSymbol = symbol
             isAdding = true
         }
@@ -715,13 +728,9 @@ extension IntradayTBoardStore {
         return (restored.records.count, {
             self.defaults.set(data, forKey: Self.key)
             self.archive = restored
-            self.cancelAdding()
-            self.expandedID = nil
-            self.editingID = nil
-            self.scrollTargetID = nil
-            self.pickedIDs.removeAll()
-            self.draftExitPrices.removeAll()
+            self.resetSelection()
             self.recordedFillNotice = nil
+            self.draftExitPrices.removeAll()
         })
     }
 }

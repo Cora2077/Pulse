@@ -52,20 +52,7 @@ struct WatchlistView: View {
     @State private var reorderRowHeight: CGFloat = 46
     @State private var shareFeedback: ShareFeedback?
     @State private var hostWindow: NSWindow?
-    /// Widest metric column seen for the current list and metric mode. Prices
-    /// print only the decimals the tick needs, so one quote can gain or lose a
-    /// digit between refreshes; sizing the column from the live text alone
-    /// would let it breathe on every tick and shove every sparkline with it.
-    /// Within one membership/mode the column only widens. A new key starts
-    /// the measurement over, since a switched metric can legitimately be
-    /// narrower.
-    @State private var metricColumnHighWater: MetricColumnMeasurement?
-
-    private struct MetricColumnMeasurement: Equatable {
-        var mode: WatchRowMetricMode
-        var symbols: Set<SymbolID>
-        var width: CGFloat
-    }
+    @State private var editingGroups = false
     @AppStorage("pulse.watchlist.orderMode.v1") private var listOrderMode = WatchlistOrderMode.manual.rawValue
     @AppStorage("pulse.watchlist.sortOption.v1") private var listSortOption = WatchlistSortOption.changePercent.rawValue
     @AppStorage("pulse.watchlist.usRegularOnly.v1") private var usRegularOnly = false
@@ -149,9 +136,8 @@ struct WatchlistView: View {
             }
         }
         .onChange(of: appState.watchlist.activeBrokerageAccountID) { _, _ in
-            appState.intradayT.expandedID = nil
-            appState.intradayT.editingID = nil
-            appState.intradayT.cancelAdding()
+            isReordering = false
+            editingGroups = false
         }
         // Only the host currently carrying the tour may pause it: the panel
         // closing must not interrupt a bubble shown in the pinned window.
@@ -201,10 +187,10 @@ struct WatchlistView: View {
 
     @ViewBuilder
     private var baseContent: some View {
-        if appState.sharedWatchlist.items.isEmpty {
+        if appState.menuQuoteItems.isEmpty {
             emptyState
         } else {
-            let showsSession = appState.showsUSWatchlistSessionControls
+            let showsSession = appState.showsMenuSessionControls
             let minute = Calendar.current.dateInterval(of: .minute, for: .now)?.start ?? .now
             TimelineView(.periodic(from: minute, by: showsSession ? 60 : 3600)) { context in
                 let date = referenceDate ?? context.date
@@ -272,41 +258,46 @@ struct WatchlistView: View {
         } label: {
             Label(PulseLocalization.localizedString("main.openWindow"), systemImage: "macwindow")
         }
-        Divider()
-        Menu {
-            ForEach(WatchRowMetricMode.allCases, id: \.self) { mode in
-                Toggle(mode.displayName, isOn: metricModeBinding(mode))
+        if currentPage == .quotes {
+            if !appState.showsMenuHoldings && !appState.sharedWatchlist.items.isEmpty {
+                Menu(PulseLocalization.localizedString("action.share")) { shareMenuContent }
             }
-        } label: {
-            Text(PulseLocalization.localizedString("watchlist.menu.display"))
-        }
-        Divider()
-        Menu {
-            // State group: where the current order comes from (checkmark semantics).
-            Toggle(
-                PulseLocalization.localizedString("watchlist.sort.manual"),
-                isOn: orderModeBinding(.manual)
-            )
-
             Divider()
-
-            ForEach(WatchlistSortOption.allCases) { option in
-                Toggle(option.title, isOn: sortOptionBinding(option))
-            }
-
-            Divider()
-
-            // Action: enter the drag-to-reorder state for the arrangement on screen.
-            Button {
-                beginAdjustingOrder()
+            Menu {
+                ForEach(WatchRowMetricMode.allCases, id: \.self) { mode in
+                    Toggle(mode.displayName, isOn: metricModeBinding(mode))
+                }
             } label: {
-                Text(PulseLocalization.localizedString(
-                    isReordering ? "watchlist.sort.adjustActive" : "watchlist.sort.adjust"
-                ))
+                Text(PulseLocalization.localizedString("watchlist.menu.display"))
             }
-            .disabled(isReordering)
-        } label: {
-            Text(PulseLocalization.localizedString("watchlist.menu.sort"))
+            Divider()
+            Menu {
+                // State group: where the current order comes from (checkmark semantics).
+                Toggle(
+                    PulseLocalization.localizedString("watchlist.sort.manual"),
+                    isOn: orderModeBinding(.manual)
+                )
+
+                Divider()
+
+                ForEach(WatchlistSortOption.allCases) { option in
+                    Toggle(option.title, isOn: sortOptionBinding(option))
+                }
+
+                Divider()
+
+                // Action: enter the drag-to-reorder state for the arrangement on screen.
+                Button {
+                    beginAdjustingOrder()
+                } label: {
+                    Text(PulseLocalization.localizedString(
+                        isReordering ? "watchlist.sort.adjustActive" : "watchlist.sort.adjust"
+                    ))
+                }
+                .disabled(isReordering || appState.showsMenuHoldings)
+            } label: {
+                Text(PulseLocalization.localizedString("watchlist.menu.sort"))
+            }
         }
         Divider()
         Button {
@@ -377,33 +368,21 @@ struct WatchlistView: View {
     }
 
     private var actionButtons: some View {
-        HStack(spacing: 7) {
-            actionGroup { windowAndPinButtons }
-            actionGroup { searchAndMenuButtons }
+        HStack(spacing: 4) {
+            searchButton
+            pinButton
+            ClusterMenu(
+                systemName: "ellipsis.circle",
+                help: PulseLocalization.localizedString("action.more"),
+                badge: softwareUpdate.availableUpdate != nil
+            ) {
+                moreMenuContent
+            }
         }
         .frame(height: 26)
     }
 
-    private func actionGroup<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        HStack(spacing: 1, content: content)
-            .padding(.horizontal, 3)
-            .padding(.vertical, 2)
-            .background { WatchlistPopoverGlass(style: .toolbar) }
-    }
-
-    @ViewBuilder private var windowAndPinButtons: some View {
-        ClusterIcon(
-            systemName: "macwindow",
-            help: PulseLocalization.localizedString("main.openWindow"),
-            springs: true
-        ) {
-            openWindow(id: MainWindow.id)
-            MainWindow.activate()
-        }
-        // The glyph names what the control governs; whether it is lit says if the window
-        // is up. A `pin.slash` for the on-state would read as "off" — a slash means muted
-        // or disabled everywhere else — and would clash with the search toggle beside it,
-        // which already states its state rather than its action.
+    private var pinButton: some View {
         ClusterIcon(
             systemName: "pin",
             help: pinHelp,
@@ -417,7 +396,7 @@ struct WatchlistView: View {
         }
     }
 
-    @ViewBuilder private var searchAndMenuButtons: some View {
+    private var searchButton: some View {
         ClusterIcon(
             systemName: "magnifyingglass",
             help: PulseLocalization.localizedString("action.search"),
@@ -432,21 +411,6 @@ struct WatchlistView: View {
         // this is where search still lives after the first symbol.
         .popover(isPresented: tourBinding(.search), arrowEdge: .bottom) {
             tourBubble(.search)
-        }
-        ClusterMenu(
-            systemName: "square.and.arrow.up",
-            help: PulseLocalization.localizedString("action.share")
-        ) {
-            shareMenuContent
-        }
-        .disabled(appState.sharedWatchlist.items.isEmpty)
-        .opacity(appState.sharedWatchlist.items.isEmpty ? 0.45 : 1)
-        ClusterMenu(
-            systemName: "ellipsis.circle",
-            help: PulseLocalization.localizedString("action.more"),
-            badge: softwareUpdate.availableUpdate != nil
-        ) {
-            moreMenuContent
         }
     }
 
@@ -483,18 +447,6 @@ struct WatchlistView: View {
         }
 
         Menu {
-            shareMenuContent
-        } label: {
-            Label(
-                PulseLocalization.localizedString("action.share"),
-                systemImage: "square.and.arrow.up"
-            )
-        }
-        .menuIndicator(.hidden)
-        .help(PulseLocalization.localizedString("action.share"))
-        .disabled(appState.sharedWatchlist.items.isEmpty)
-
-        Menu {
             moreMenuContent
         } label: {
             Label(
@@ -515,6 +467,149 @@ struct WatchlistView: View {
         }
     }
 
+    private var accountMenu: some View {
+        let active = appState.watchlist.activeBrokerageAccountID
+        return Menu {
+            ForEach(BrokerageAccountID.allCases, id: \.self) { id in
+                Button(AccountIdentity.title(id)) { _ = appState.selectBrokerageAccount(id) }
+            }
+        } label: {
+            Text(AccountIdentity.title(active)).lineLimit(1)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .font(.system(size: 11, weight: .medium))
+        .disabled(isReordering)
+    }
+
+    private enum Page: CaseIterable {
+        case quotes, open, history
+
+        var title: String {
+            switch self {
+            case .quotes: MainWorkspacePage.copy("行情", "Quotes")
+            case .open: MainWorkspacePage.copy("做 T", "Open T")
+            case .history: MainWorkspacePage.copy("T 记录", "History")
+            }
+        }
+    }
+
+    private var currentPage: Page {
+        guard appState.intradayT.isVisible else { return .quotes }
+        return appState.intradayT.showsCompleted ? .history : .open
+    }
+
+    private func selectPage(_ page: Page) {
+        exitSearch()
+        editingGroups = false
+        guard page != currentPage else { return }
+        let board = appState.intradayT
+        board.resetSelection()
+        board.isVisible = page != .quotes
+        board.showsCompleted = page == .history
+        if page == .quotes { maybeStartTour() }
+        else if isTourHost { appState.onboarding.pauseTour() }
+    }
+
+    private var pageTabs: some View {
+        let count = openRecords.count
+        return HStack(spacing: 2) {
+            ForEach(Page.allCases, id: \.self) { page in
+                let active = currentPage == page
+                Button {
+                    selectPage(page)
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(page.title)
+                        if page == .open && count > 0 {
+                            Text(String(count))
+                                .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(Color.accentColor)
+                                .padding(.horizontal, 5)
+                                .frame(height: 15)
+                                .background(Color.accentColor.opacity(0.12), in: Capsule())
+                        }
+                    }
+                    .font(.system(size: 12, weight: active ? .semibold : .medium))
+                    .foregroundStyle(active ? Color.primary : .secondary)
+                    .frame(maxWidth: .infinity, minHeight: 26)
+                    .background {
+                        if active {
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(colorScheme == .dark ? Color.white.opacity(0.16) : Color.white)
+                                .shadow(color: .black.opacity(0.12), radius: 1, y: 1)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(active ? .isSelected : [])
+                .disabled(isReordering)
+            }
+        }
+        .padding(2)
+        .background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private var quoteHeader: some View {
+        let shared = appState.sharedWatchlist
+        let holdings = MainWorkspacePage.copy("持仓", "Holdings")
+        let groupTitle = shared.selectedGroup?.name ?? MainWorkspacePage.copy("自选", "Watchlist")
+        let sharedTitle = groupTitle == holdings ? MainWorkspacePage.copy("自选 · ", "Watchlist · ") + groupTitle : groupTitle
+        return HStack(spacing: 6) {
+            if editingGroups {
+                WatchlistGroupBar(isDisabled: isReordering, usesGlass: host == .menuBar, onSelect: selectGroup)
+                Button(PulseLocalization.localizedString("action.done")) { editingGroups = false }
+                    .buttonStyle(.plain)
+            } else {
+                Menu {
+                    Button(holdings) { appState.prefersMenuHoldings = true }
+                        .disabled(appState.menuHoldings.isEmpty)
+                    Divider()
+                    ForEach(shared.groups) { group in
+                        Button(MainWorkspacePage.copy("自选 · ", "Watchlist · ") + group.name) { selectGroup(group.id) }
+                    }
+                    Divider()
+                    Button(MainWorkspacePage.copy("管理分组…", "Manage groups…")) {
+                        appState.prefersMenuHoldings = false
+                        editingGroups = true
+                    }
+                } label: {
+                    Text(appState.showsMenuHoldings ? holdings : sharedTitle)
+                        .lineLimit(1)
+                }
+                .menuStyle(.borderlessButton)
+                .disabled(isReordering)
+                Spacer(minLength: 0)
+                Text(MainWorkspacePage.copy("最新价", "Last")).frame(width: 62, alignment: .trailing)
+                Button(appState.settings.watchRowMetricMode.displayName) {
+                    appState.settings.watchRowMetricMode = appState.settings.watchRowMetricMode.next
+                }
+                .buttonStyle(.plain)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .frame(width: 64, alignment: .trailing)
+                Text(isReordering ? "" : MainWorkspacePage.copy("做 T", "T")).frame(width: 28)
+            }
+        }
+        .font(.system(size: 11, weight: .medium))
+        .foregroundStyle(.secondary)
+        .frame(height: 22)
+    }
+
+    private var openRecords: [IntradayTRecord] {
+        appState.intradayT.openRecords(for: appState.watchlist.activeBrokerageAccountID)
+    }
+
+    private func tAction(for item: WatchItem) -> (() -> Void)? {
+        guard !appState.intradayT.archiveIsUnreadable, appState.intradayT.security(for: item) != nil else { return nil }
+        return {
+            editingGroups = false
+            appState.intradayT.open(item.symbol, account: appState.watchlist.activeBrokerageAccountID)
+            if isTourHost { appState.onboarding.pauseTour() }
+        }
+    }
+
     private var chrome: some View {
         VStack(spacing: 7) {
             // The pinned window has a title bar of its own; its actions move up into it
@@ -530,6 +625,7 @@ struct WatchlistView: View {
                         .font(.system(size: 12.5, weight: .semibold))
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
+                    if appState.watchlist.brokerageAccountsEnabled { accountMenu }
                     Spacer(minLength: 4)
                     actionButtons
                         .fixedSize()
@@ -538,32 +634,14 @@ struct WatchlistView: View {
                     shareFeedbackOverlay
                 }
             }
-            HStack(spacing: 6) {
-                WatchlistGroupBar(isDisabled: isReordering, showsSelection: !appState.intradayT.isVisible,
-                                  usesGlass: host == .menuBar, onSelect: selectGroup)
-                    .frame(maxWidth: .infinity)
-                Divider().frame(height: 15)
-                Button {
-                    exitSearch()
-                    appState.intradayT.isVisible = true
-                    if isTourHost { appState.onboarding.pauseTour() }
-                } label: {
-                    Text(MainWorkspacePage.copy("做 T", "T Board"))
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(appState.intradayT.isVisible ? Color.accentColor : Color.secondary)
-                        .padding(.horizontal, 8)
-                        .frame(height: 22)
-                        .background(appState.intradayT.isVisible ? Color.accentColor.opacity(0.13) : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: 6))
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.pressable)
-                .accessibilityAddTraits(appState.intradayT.isVisible ? .isSelected : [])
-                .disabled(isReordering)
-                .fixedSize()
+            HStack(spacing: 8) {
+                if host == .pinnedWindow && appState.watchlist.brokerageAccountsEnabled { accountMenu }
+                pageTabs
             }
             if searchSession.isActive {
                 searchField
+            } else if currentPage == .quotes {
+                quoteHeader
             }
         }
         .overlay(alignment: .topTrailing) {
@@ -587,6 +665,15 @@ struct WatchlistView: View {
                 .opacity(0)
                 .frame(width: 0, height: 0)
                 .accessibilityHidden(true)
+        }
+        .background {
+            if !editingGroups && !isReordering && currentPage == .quotes && !searchSession.isActive {
+                ForEach(Array(appState.sharedWatchlist.groups.prefix(9).enumerated()), id: \.element.id) { index, group in
+                    Button("") { selectGroup(group.id) }
+                        .keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: .command)
+                        .opacity(0).frame(width: 0, height: 0).accessibilityHidden(true)
+                }
+            }
         }
         .background {
             HostWindowReader { hostWindow = $0 }
@@ -701,7 +788,7 @@ struct WatchlistView: View {
                 appState.onboarding.completeStep(.detail)
                 Task { @MainActor in
                     try? await Task.sleep(for: .milliseconds(180))
-                    if let first = appState.sharedWatchlist.items.first {
+                    if let first = appState.menuQuoteItems.first {
                         route = .detail(first.symbol)
                     }
                 }
@@ -717,9 +804,9 @@ struct WatchlistView: View {
     private var tourAnchorAvailable: Bool {
         switch appState.onboarding.tourResumeStep {
         case .search:
-            appState.sharedWatchlist.items.isEmpty
+            appState.menuQuoteItems.isEmpty
         case .detail, .pin:
-            !appState.sharedWatchlist.items.isEmpty
+            !appState.menuQuoteItems.isEmpty
         case .kline:
             false
         }
@@ -781,11 +868,8 @@ struct WatchlistView: View {
     }
 
     private func selectGroup(_ id: UUID) {
-        if appState.intradayT.isVisible {
-            appState.intradayT.isVisible = false
-            exitSearch()
-            maybeStartTour()
-        }
+        appState.prefersMenuHoldings = false
+        if currentPage != .quotes { selectPage(.quotes) }
         guard appState.sharedWatchlist.selectedGroupID != id else { return }
         exitSearch()
         isReordering = false
@@ -806,86 +890,28 @@ struct WatchlistView: View {
         }
     }
 
-    /// The column width to lay rows out with: the recorded high-water mark
-    /// when it belongs to this list and mode, otherwise the fresh measurement.
-    private func stableMetricColumnWidth(for measurement: MetricColumnMeasurement) -> CGFloat {
-        guard let mark = metricColumnHighWater,
-              mark.mode == measurement.mode, mark.symbols == measurement.symbols else {
-            return measurement.width
-        }
-        return max(mark.width, measurement.width)
-    }
-
-    /// Advances the high-water mark, or restarts it when the list or mode
-    /// changed. Called from `onChange` so state never mutates mid-render.
-    private func recordMetricColumn(_ measurement: MetricColumnMeasurement) {
-        if let mark = metricColumnHighWater,
-           mark.mode == measurement.mode, mark.symbols == measurement.symbols {
-            guard measurement.width > mark.width else { return }
-        }
-        metricColumnHighWater = measurement
-    }
-
-    private func watchRowMetricColumnWidth(for items: [WatchItem], usSession: USWatchlistSession?) -> CGFloat {
-        let mode = appState.settings.watchRowMetricMode
-        let widths = items.map { item -> CGFloat in
-            let rawQuote = appState.market.quote(for: item.symbol)
-            let session = appState.isIndex(item.symbol) ? nil : usSession
-            let selection = session?.display(rawQuote)
-            let quote = selection == nil ? rawQuote : selection?.quote
-            let metrics = quote.flatMap { PositionMetrics(item: item, quote: $0) }
-            let display = WatchRow.metricDisplay(
-                selection: selection,
-                quote: quote,
-                metrics: metrics,
-                mode: mode,
-                item: item,
-                palette: appState.palette,
-                basis: appState.settings.positionCostBasis,
-                records: appState.sharedWatchlist.records(for: item.symbol)
-            )
-            let priceText = quote.map { PriceFormatter.price($0.price, market: item.symbol.market) } ?? "—"
-            let sessionLabel = appState.isIndex(item.symbol) || session != nil
-                ? nil
-                : quote?.marketState?.extendedSessionLabel
-            return WatchRowColumnLayout.metricWidth(
-                priceText: priceText,
-                metricText: display.text,
-                sessionLabel: sessionLabel,
-                presentation: .popover
-            )
-        }
-        return widths.max() ?? 52
-    }
-
-    private var watchRowTitleColumnWidth: CGFloat {
-        let widths = displayedItems().map { item in
-            WatchRowColumnLayout.titleWidth(
-                name: item.resolvedDisplayName,
-                symbolCode: item.symbol.displayCode,
-                marketName: item.symbol.market.displayName,
-                presentation: .popover,
-                trailingAccessoryWidth: appState.sharedWatchlist.isPinned(item.symbol) ? 11 : 0
-            )
-        }
-        return widths.max() ?? 48
-    }
-
     private func automaticSortValue(usSession: USWatchlistSession?) -> ((WatchItem) -> Double?)? {
         guard listOrderMode == WatchlistOrderMode.automatic.rawValue,
               let option = WatchlistSortOption(rawValue: listSortOption) else { return nil }
+        let holdings = appState.showsMenuHoldings
         return { item in
             guard let usSession, !appState.isIndex(item.symbol) else {
-                return WatchlistDisplayOrder.value(for: item, option: option, appState: appState)
+                guard let quote = appState.market.quote(for: item.symbol) else { return nil }
+                return WatchlistDisplayOrder.value(for: item, option: option, appState: appState, quote: quote, records: holdings ? [item] : nil)
             }
             let selected = usSession.display(appState.market.quote(for: item.symbol))
             guard !selected.showsFallback, let quote = selected.quote,
                   selected.hasChange || (option != .changePercent && option != .todayPnL) else { return nil }
-            return WatchlistDisplayOrder.value(for: item, option: option, appState: appState, quote: quote)
+            return WatchlistDisplayOrder.value(for: item, option: option, appState: appState, quote: quote, records: holdings ? [item] : nil)
         }
     }
 
     private func displayedItems(at date: Date = .now, usSession: USWatchlistSession? = nil) -> [WatchItem] {
+        if appState.showsMenuHoldings {
+            return WatchlistDisplayOrder.ordered(appState.menuHoldings, pinned: [],
+                prioritizeOpenMarkets: appState.settings.prioritizeOpenMarkets, at: date,
+                sortValue: automaticSortValue(usSession: usSession))
+        }
         if isReordering, let reorderSymbols {
             let base = appState.sharedWatchlist.items
             let bySymbol = Dictionary(uniqueKeysWithValues: base.map { ($0.symbol, $0) })
@@ -897,7 +923,7 @@ struct WatchlistView: View {
             prioritizeOpenMarkets: appState.settings.prioritizeOpenMarkets,
             at: date,
             bypass: isReordering,
-            sortValue: automaticSortValue(usSession: usSession ?? (appState.showsUSWatchlistSessionControls
+            sortValue: automaticSortValue(usSession: usSession ?? (appState.showsMenuSessionControls
                 ? USWatchlistSession(at: date, regularOnly: usRegularOnly) : nil))
         )
     }
@@ -960,16 +986,15 @@ struct WatchlistView: View {
                 .controlSize(.small)
                 .padding(.trailing, 12)
                 .padding(.bottom, 4)
-            } else if appState.intradayT.isVisible {
-                if let quote = tBoardQuoteSymbols.compactMap({ appState.market.quote(for: $0) }).max(by: { $0.timestamp < $1.timestamp }) {
+            } else {
+                let symbols = appState.intradayT.isVisible ? tBoardQuoteSymbols : Set(appState.menuQuoteItems.map(\.symbol))
+                if let quote = symbols.compactMap({ appState.market.quote(for: $0) }).max(by: { $0.timestamp < $1.timestamp }) {
                     Text(appState.quoteMarketTimeText(for: quote))
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                         .padding(.trailing, 12)
                         .padding(.bottom, 4)
                 }
-            } else {
-                planEntryChip
             }
         }
         .overlay(alignment: .top) {
@@ -977,71 +1002,6 @@ struct WatchlistView: View {
                 Rectangle().fill(.separator.opacity(0.55)).frame(height: 0.5).allowsHitTesting(false)
             }
         }
-    }
-
-    /// The trade-plan overview lives here rather than in the header's action
-    /// cluster or a strip under the group bar.
-    ///
-    /// This row is already the status line — the market's health is a couple of
-    /// points to the left — and a plan coming into range is the same kind of
-    /// fact. It also costs nothing: the list is `110 + 48 per row` against a
-    /// 600pt cap, so a strip of its own would have taken a row off every
-    /// watchlist already at ten instruments. The header cluster was the other
-    /// candidate, and a fifth glyph beside the pin would still have had to say
-    /// how many plans were in range, which is the only part worth knowing.
-    ///
-    /// It is always present — never appearing and disappearing — so the list
-    /// below it never shifts by a row, and the target glyph gains a lit chip
-    /// once something is in range. That is the whole "notice without opening
-    /// the app" story, with no notification permission involved.
-    private var planEntryChip: some View {
-        let summary = TradePlanOverview.summary(
-            appState.watchlist.tradePlanEntries,
-            currentPrice: { appState.market.quote(for: $0)?.price }
-        )
-        let isLit = summary.reached > 0
-        return Button {
-            route = .planList
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: isLit ? "target" : "scope")
-                    .font(.system(size: 9, weight: .medium))
-                Text(planEntryLabel(summary))
-                    .font(.system(size: 10, weight: isLit ? .semibold : .regular))
-            }
-            // The accent rather than the up/down colours: this badge speaks for
-            // plans across several instruments at once, and a buy plan arriving
-            // in range means the price *fell* — painting that red would read as
-            // a gain. The row-level bar on the overview page keeps the
-            // direction colour, because there a single plan owns the row.
-            .foregroundStyle(isLit ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
-            .padding(.horizontal, 6)
-            .frame(height: 22)
-            .background(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .fill(isLit ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.05))
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.pressable)
-        .help(PulseLocalization.localizedString("plan.entry.help"))
-        .padding(.trailing, 12)
-        .padding(.bottom, 4)
-    }
-
-    /// Counts every plan rather than only the live ones, so this badge and the
-    /// overview header can never print different totals for the same watchlist.
-    /// The header is where the live/settled split gets explained.
-    private func planEntryLabel(_ summary: TradePlanOverview.Summary) -> String {
-        if summary.total == 0 {
-            return PulseLocalization.localizedString("plan.entry.empty")
-        }
-        if summary.reached > 0 {
-            return PulseLocalization.localizedString(
-                "plan.entry.reached", summary.total, summary.reached
-            )
-        }
-        return PulseLocalization.localizedString("plan.entry.waiting", summary.total)
     }
 
     private var footerShowsFallback: Bool {
@@ -1369,7 +1329,8 @@ struct WatchlistView: View {
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(350))
             guard normalizedSearchQuery(searchSession.text) == queryAtAddition else { return }
-            exitSearch()
+            appState.prefersMenuHoldings = false
+            selectPage(.quotes)
         }
     }
 
@@ -1454,17 +1415,14 @@ struct WatchlistView: View {
     /// own hover treatment, and reordering is a SwiftUI gesture.
     private func watchList(at date: Date, usSession: USWatchlistSession?) -> some View {
         let items = displayedItems(at: date, usSession: usSession)
-        let titleColumnWidth = watchRowTitleColumnWidth
-        let measurement = MetricColumnMeasurement(
-            mode: appState.settings.watchRowMetricMode,
-            symbols: Set(items.map(\.symbol)),
-            width: watchRowMetricColumnWidth(for: items, usSession: usSession)
-        )
-        let metricColumnWidth = stableMetricColumnWidth(for: measurement)
+        let titleColumnWidth: CGFloat = 86
+        let metricColumnWidth: CGFloat = 132
+        let openSymbols = Set(openRecords.map(\.symbol))
+        let holdings = appState.showsMenuHoldings
         // One switch decides the whole group: every row on this list either shares
         // the reference clock or keeps its own, never a mix, or two rows would
         // claim the same x means different things.
-        let sharedAxis = appState.sharedWatchlist.isChinaAligned(appState.sharedWatchlist.selectedGroupID)
+        let sharedAxis = !holdings && appState.sharedWatchlist.isChinaAligned(appState.sharedWatchlist.selectedGroupID)
             && items.contains(where: { IntradaySharedAxis.supports($0.symbol.market) })
             ? IntradaySharedAxis(markets: (appState.sharedWatchlist.selectedGroup?.symbols ?? []).map(\.market), referenceDate: date)
             : nil
@@ -1472,8 +1430,8 @@ struct WatchlistView: View {
             LazyVStack(spacing: 0) {
                 if let sharedAxis {
                     IntradayAxisRuler(axis: sharedAxis)
-                        .padding(.leading, 8 + titleColumnWidth + 8)
-                        .padding(.trailing, 8 + metricColumnWidth + 8 + (isReordering ? 32 : 0))
+                        .padding(.leading, 8 + titleColumnWidth + 6)
+                        .padding(.trailing, 8 + metricColumnWidth + 6 + 34)
                         .help("北京时间；阴影为 A 股午休，韩国仍连续交易")
                 }
                 ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
@@ -1483,10 +1441,13 @@ struct WatchlistView: View {
                         item: item,
                         titleColumnWidth: titleColumnWidth,
                         metricColumnWidth: metricColumnWidth,
-                        isPinned: appState.sharedWatchlist.isPinned(item.symbol),
+                        isPinned: !holdings && appState.sharedWatchlist.isPinned(item.symbol),
                         isReordering: isReordering,
                         sharedAxis: sharedAxis,
-                        usSession: session
+                        usSession: session,
+                        hasOpenT: openSymbols.contains(item.symbol),
+                        onT: tAction(for: item),
+                        isHoldings: holdings
                     ) {
                         route = .detail(item.symbol, usScope: session?.scope == .overnight ? .overnight : nil)
                     }
@@ -1509,11 +1470,13 @@ struct WatchlistView: View {
                     }
                     .contextMenu {
                         if !isReordering {
-                            Toggle(
-                                PulseLocalization.localizedString("watchlist.sort.pinToTop"),
-                                isOn: pinnedBinding(item.symbol)
-                            )
-                            Divider()
+                            if !holdings {
+                                Toggle(
+                                    PulseLocalization.localizedString("watchlist.sort.pinToTop"),
+                                    isOn: pinnedBinding(item.symbol)
+                                )
+                                Divider()
+                            }
                             Button(PulseLocalization.localizedString("action.pinToMenuBar")) {
                                 appState.settings.primarySymbol = item.symbol
                                 appState.settings.menuBarMode = .single
@@ -1530,39 +1493,38 @@ struct WatchlistView: View {
                                     route = .position(item.symbol, .list)
                                 }
                             }
-                            if appState.intradayT.security(for: item) != nil {
-                                Button(MainWorkspacePage.copy("加入做 T", "Add to T Board")) {
-                                    appState.intradayT.open(item.symbol, account: appState.watchlist.activeBrokerageAccountID)
-                                    if isTourHost { appState.onboarding.pauseTour() }
+                            if let action = tAction(for: item) {
+                                Button(MainWorkspacePage.copy("做 T", "T Board"), action: action)
+                            }
+                            if !holdings {
+                                Menu(PulseLocalization.localizedString("watchlist.group.membership")) {
+                                    ForEach(appState.sharedWatchlist.groups) { group in
+                                        // Toggle renders as a native checkmark menu
+                                        // item; a Label's icon does not survive menu
+                                        // rendering on macOS.
+                                        Toggle(group.name, isOn: membershipBinding(item.symbol, group.id))
+                                    }
                                 }
-                            }
-                            Menu(PulseLocalization.localizedString("watchlist.group.membership")) {
-                                ForEach(appState.sharedWatchlist.groups) { group in
-                                    // Toggle renders as a native checkmark menu
-                                    // item; a Label's icon does not survive menu
-                                    // rendering on macOS.
-                                    Toggle(group.name, isOn: membershipBinding(item.symbol, group.id))
-                                }
-                            }
-                            Divider()
-                            Button(PulseLocalization.localizedString("watchlist.sort.adjust")) {
-                                beginAdjustingOrder()
-                            }
-                            if let currentGroup = appState.sharedWatchlist.selectedGroup {
                                 Divider()
-                                Button(
-                                    PulseLocalization.localizedString(
-                                        "watchlist.group.removeCurrent",
-                                        currentGroup.name
-                                    ),
-                                    role: .destructive
-                                ) {
-                                    withAnimation(.snappy(duration: 0.22)) {
-                                        appState.sharedWatchlist.setMembership(
-                                            item.symbol,
-                                            in: currentGroup.id,
-                                            included: false
-                                        )
+                                Button(PulseLocalization.localizedString("watchlist.sort.adjust")) {
+                                    beginAdjustingOrder()
+                                }
+                                if let currentGroup = appState.sharedWatchlist.selectedGroup {
+                                    Divider()
+                                    Button(
+                                        PulseLocalization.localizedString(
+                                            "watchlist.group.removeCurrent",
+                                            currentGroup.name
+                                        ),
+                                        role: .destructive
+                                    ) {
+                                        withAnimation(.snappy(duration: 0.22)) {
+                                            appState.sharedWatchlist.setMembership(
+                                                item.symbol,
+                                                in: currentGroup.id,
+                                                included: false
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1595,9 +1557,6 @@ struct WatchlistView: View {
         .animation(.snappy(duration: 0.16), value: items.map(\.symbol))
         .onChange(of: isReordering) { _, active in
             if !active { reorderDrag = nil }
-        }
-        .onChange(of: measurement, initial: true) { _, measurement in
-            recordMetricColumn(measurement)
         }
     }
 
@@ -1722,6 +1681,10 @@ struct WatchlistView: View {
     /// State switch: bring back the remembered custom order. Does not enter the reorder UI.
     private func selectCustomOrder() {
         searchSession.text = ""
+        if appState.showsMenuHoldings {
+            listOrderMode = WatchlistOrderMode.manual.rawValue
+            return
+        }
         withAnimation(.snappy(duration: 0.16)) {
             _ = appState.sharedWatchlist.restoreManualOrder()
             enforcePinnedOrder()
@@ -1750,7 +1713,7 @@ struct WatchlistView: View {
     }
 
     private func applySort(_ option: WatchlistSortOption, animated: Bool = true) {
-        if listOrderMode == WatchlistOrderMode.manual.rawValue {
+        if !appState.showsMenuHoldings && listOrderMode == WatchlistOrderMode.manual.rawValue {
             appState.sharedWatchlist.rememberManualOrder()
         }
 
@@ -2166,6 +2129,13 @@ struct WatchRow: View {
     /// the shared axis existed.
     var sharedAxis: IntradaySharedAxis?
     var usSession: USWatchlistSession?
+    /// A T-trade is already running for this symbol, so the row shows the active
+    /// state instead of the "add one" affordance.
+    var hasOpenT = false
+    var onT: (() -> Void)? = nil
+    /// Holdings rows own a single quantity basis, so their metric is resolved
+    /// from this one item rather than from every list the symbol appears on.
+    var isHoldings = false
     let onOpen: () -> Void
     @State private var hovering = false
 
@@ -2177,6 +2147,12 @@ struct WatchRow: View {
         let color = appState.palette.color(for: change)
         let metrics = quote.flatMap { PositionMetrics(item: item, quote: $0) }
         let metricMode = appState.settings.watchRowMetricMode
+        // Shared watchlist records are keyed by symbol, so in the holdings list
+        // they would borrow another list's cost basis. Holdings resolve the
+        // metric from this row's own lot instead.
+        let metricRecords: [WatchItem] = isHoldings
+            ? [item]
+            : appState.sharedWatchlist.records(for: item.symbol)
         let metricDisplay = Self.metricDisplay(
             selection: selection,
             quote: quote,
@@ -2185,7 +2161,7 @@ struct WatchRow: View {
             item: item,
             palette: appState.palette,
             basis: appState.settings.positionCostBasis,
-                records: appState.sharedWatchlist.records(for: item.symbol)
+            records: metricRecords
         )
         let priceText = quote.map { PriceFormatter.price($0.price, market: item.symbol.market) } ?? "—"
         // Indices don't trade pre/post; their quote is just the last regular
@@ -2195,9 +2171,8 @@ struct WatchRow: View {
             : quote?.marketState?.extendedSessionLabel
 
         // In reorder mode, row tap gestures are fully detached so the row-move drag gesture owns mousedown.
-        HStack(spacing: 8) {
-            HStack(spacing: 8) {
-                // The list's widest required title establishes one shared column; the aligned remainder goes to every sparkline.
+        HStack(spacing: 6) {
+            HStack(spacing: 6) {
                 VStack(alignment: .leading, spacing: 2.5) {
                     titleLabel
                     HStack(spacing: 4) {
@@ -2207,19 +2182,6 @@ struct WatchRow: View {
                             .font(.system(size: 10).monospaced())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
-                        // A written thesis is invisible otherwise, and the whole
-                        // point of writing one is to read it again later.
-                        if item.thesis?.isEmpty == false {
-                            Image(systemName: "text.alignleft")
-                                .font(.system(size: 8))
-                                .foregroundStyle(.tertiary)
-                                .help(PulseLocalization.localizedString("detail.section.thesis"))
-                        }
-                        // The whole point of a plan is the moment its price
-                        // arrives, which is only useful if it can be seen from
-                        // the list. Nothing is stored for this: the row asks
-                        // the quote, exactly like the detail block does.
-                        planIndicator(for: item, quote: rawQuote)
                     }
                 }
                 .frame(width: titleColumnWidth, alignment: .leading)
@@ -2230,7 +2192,10 @@ struct WatchRow: View {
             .contentShape(Rectangle())
             .gesture(TapGesture().onEnded { onOpen() }, isEnabled: !isReordering)
 
-            VStack(alignment: .trailing, spacing: 2.5) {
+            // The parent hands over the whole two-column metric width including
+            // its inner gap, so the fixed indicator column can take what it
+            // needs and the remainder belongs to the price column.
+            HStack(alignment: .center, spacing: 6) {
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
                     if let sessionLabel {
                         Text(sessionLabel)
@@ -2239,6 +2204,7 @@ struct WatchRow: View {
                     }
                     Text(priceText)
                         .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(color)
                         .lineLimit(1)
                         .minimumScaleFactor(0.75)
                         .allowsTightening(true)
@@ -2256,7 +2222,10 @@ struct WatchRow: View {
                         )
                         .animation(.snappy(duration: 0.25), value: priceText)
                 }
+                .frame(maxWidth: .infinity, alignment: .trailing)
+
                 rowMetricView(display: metricDisplay)
+                    .frame(width: Self.metricValueColumnWidth, alignment: .trailing)
             }
             .frame(width: metricColumnWidth, alignment: .trailing)
             .layoutPriority(2)
@@ -2269,16 +2238,19 @@ struct WatchRow: View {
             .help(PulseLocalization.localizedString("watchRow.metricHelp"))
 
             if isReordering {
+                // Same footprint as the T button, so the metrics above it never shift when a drag begins.
                 Image(systemName: "line.3.horizontal")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.tertiary)
-                    .frame(width: 24)
+                    .frame(width: Self.tButtonWidth, height: Self.tButtonHeight)
                     .transition(.move(edge: .trailing).combined(with: .opacity))
                     .help(PulseLocalization.localizedString("watchRow.dragHelp"))
+            } else {
+                tButton
             }
         }
+        .frame(height: Self.rowHeight)
         .padding(.horizontal, 8)
-        .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 7)
@@ -2294,6 +2266,51 @@ struct WatchRow: View {
         }
         .onChange(of: isReordering) { _, active in
             if active { hovering = false }
+        }
+    }
+
+    /// The 340pt menu bar list gives every row a fixed 48pt height, and the
+    /// metric column's trailing 64pt is the indicator. Both are shared with the
+    /// drag handle so reordering cannot move anything horizontally.
+    private static let rowHeight: CGFloat = 48
+    private static let tButtonWidth: CGFloat = 28
+    private static let tButtonHeight: CGFloat = 24
+    private static let metricValueColumnWidth: CGFloat = 64
+
+    /// A T-trade entry point: blue "T" while one is running, a gray plus to add
+    /// one, and an empty placeholder when the row cannot trade T so the columns
+    /// stay aligned across the list.
+    @ViewBuilder
+    private var tButton: some View {
+        if let onT {
+            Button(action: onT) {
+                Group {
+                    if hasOpenT {
+                        Text("T")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(Color.accentColor)
+                    } else {
+                        Image(systemName: "plus")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .frame(width: Self.tButtonWidth, height: Self.tButtonHeight)
+                .background(
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(hasOpenT
+                            ? Color.accentColor.opacity(0.18)
+                            : Color.primary.opacity(0.07))
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 6))
+            }
+            .buttonStyle(.plain)
+            .help(hasOpenT ? MainWorkspacePage.copy("查看进行中的做 T", "Open T record") : MainWorkspacePage.copy("新增做 T", "New T record"))
+            .accessibilityLabel(hasOpenT ? MainWorkspacePage.copy("查看进行中的做 T", "Open T record") : MainWorkspacePage.copy("新增做 T", "New T record"))
+        } else {
+            Color.clear
+                .frame(width: Self.tButtonWidth, height: Self.tButtonHeight)
+                .accessibilityHidden(true)
         }
     }
 
@@ -2343,24 +2360,6 @@ struct WatchRow: View {
                                 palette: palette, basis: basis, records: records)
     }
 
-    /// A filled target once any plan's price has arrived, a hollow scope while
-    /// plans are only waiting, and nothing at all without plans. Tinted by the
-    /// direction the reached plan trades in, matching the detail block.
-    @ViewBuilder
-    private func planIndicator(for item: WatchItem, quote: Quote?) -> some View {
-        if let reached = quote.flatMap({ item.reachedPlan(at: $0.price) }) {
-            Image(systemName: "target")
-                .font(.system(size: 8))
-                .foregroundStyle(PlanSideStyle.color(for: reached.kind))
-                .help(PulseLocalization.localizedString("plan.reached"))
-        } else if item.hasActivePlans {
-            Image(systemName: "scope")
-                .font(.system(size: 8))
-                .foregroundStyle(.tertiary)
-                .help(PulseLocalization.localizedString("detail.section.plan"))
-        }
-    }
-
     @ViewBuilder
     private var titleLabel: some View {
         HStack(spacing: 3) {
@@ -2391,23 +2390,9 @@ struct WatchRow: View {
     }
 
     @ViewBuilder
-    private func rowMetricView(quote: Quote?, metrics: PositionMetrics?, mode: WatchRowMetricMode) -> some View {
-        let display = Self.rowMetricDisplay(
-            quote: quote,
-            metrics: metrics,
-            mode: mode,
-            item: item,
-            palette: appState.palette,
-            basis: appState.settings.positionCostBasis,
-                records: appState.sharedWatchlist.records(for: item.symbol)
-        )
-        rowMetricView(display: display)
-    }
-
-    @ViewBuilder
     private func rowMetricView(display: (text: String, color: Color)) -> some View {
         Text(display.text)
-            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+            .font(.system(size: 12, weight: .semibold).monospacedDigit())
             .foregroundStyle(display.color)
             .lineLimit(1)
             .minimumScaleFactor(0.65)

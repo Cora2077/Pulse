@@ -104,9 +104,16 @@ enum PopoverResizeSelfTest {
         expect(search.isActive, "Search must respond to a click through the glass toolbar")
         click(263, 23)
         expect(!search.isActive, "Search must close when its toolbar button is clicked again")
-        click(78, 55)
-        expect(state.sharedWatchlist.selectedGroupID == second, "A group must respond to a click next to the lens")
-        click(53, 92)
+        click(170, 58)
+        expect(state.intradayT.isVisible && !state.intradayT.showsCompleted, "Open T tab")
+        click(270, 58)
+        expect(state.intradayT.isVisible && state.intradayT.showsCompleted, "T history tab")
+        click(65, 58)
+        expect(!state.intradayT.isVisible, "Quotes tab")
+        state.prefersMenuHoldings = false
+        state.sharedWatchlist.selectGroup(second)
+        settle(hosting)
+        click(53, 135)
         expect(route == .detail(symbol), "A watchlist row must still open the instrument after changing groups")
     }
 

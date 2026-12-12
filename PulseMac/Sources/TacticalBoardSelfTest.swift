@@ -311,6 +311,7 @@ enum TacticalBoardSelfTest {
             appState.watchlist.addTransaction(symbol, .init(kind: .buy, price: 100, quantity: quantity,
                 date: Calendar.current.startOfDay(for: .now).addingTimeInterval(-86_400)))
         }
+        appState.prefersMenuHoldings = false
         appState.sharedWatchlist.selectGroup(groupID)
         appState.sharedWatchlist.reorder([first, second])
         appState.settings.prioritizeOpenMarkets = false

@@ -8,6 +8,7 @@ enum TimeAxisSelfTest {
     static func run() -> Bool {
         guard CommandLine.arguments.contains("--main-window-demo") else { return false }
         let state = AppState()
+        state.prefersMenuHoldings = false
         let defaults = UserDefaults(suiteName: MainWindowDemo.userDefaultsSuite)!
         defaults.set(WatchlistOrderMode.manual.rawValue, forKey: "pulse.watchlist.orderMode.v1")
         guard let group = state.sharedWatchlist.createGroup(named: "同轴验证") else { return false }
@@ -79,6 +80,7 @@ enum TimeAxisSelfTest {
     static func runUSWatchlistSessions() -> Bool {
         guard CommandLine.arguments.contains("--main-window-demo") else { return false }
         let state = AppState()
+        state.prefersMenuHoldings = false
         let defaults = UserDefaults(suiteName: MainWindowDemo.userDefaultsSuite)!
         let night = IntradayTrendSnapshot(candles: [], market: .us, now: .now, usScope: .overnight).session
         let now = night.open.addingTimeInterval(5 * 3_600)

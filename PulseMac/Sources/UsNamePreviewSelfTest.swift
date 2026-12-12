@@ -115,6 +115,7 @@ enum UsNamePreviewSelfTest {
         // Both surfaces list from the shared facade, not from the financial
         // store, so the group under review must be the shared selection — every
         // other physical group is emptied first, or its rows would be drawn too.
+        state.prefersMenuHoldings = false
         state.sharedWatchlist.selectGroup(groupID)
 
         // Baseline: the store must really hold the English name for every row,

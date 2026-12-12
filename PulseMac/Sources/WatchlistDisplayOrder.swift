@@ -39,6 +39,14 @@ enum WatchlistDisplayOrder {
         guard !bypass else { return base }
         let pinned = Set(watchlist.group(for: groupID ?? watchlist.selectedGroupID)?.pinnedSymbols ?? [])
 
+        return ordered(base, pinned: pinned, prioritizeOpenMarkets: prioritizeOpenMarkets, at: date, sortValue: sortValue)
+    }
+
+    @MainActor
+    static func ordered(
+        _ base: [WatchItem], pinned: Set<SymbolID>, prioritizeOpenMarkets: Bool,
+        at date: Date, sortValue: ((WatchItem) -> Double?)?
+    ) -> [WatchItem] {
         guard let sortValue else {
             // Manual order: nothing is added unless the session preference is on.
             guard prioritizeOpenMarkets, !base.isEmpty else { return base }
@@ -94,13 +102,14 @@ enum WatchlistDisplayOrder {
 
     @MainActor
     static func value(
-        for item: WatchItem, option: WatchlistSortOption, appState: AppState, quote: Quote
+        for item: WatchItem, option: WatchlistSortOption, appState: AppState, quote: Quote,
+        records: [WatchItem]? = nil
     ) -> Double? {
         if option == .changePercent {
             let change = quote.changePercent
             return change.isFinite ? change : nil
         }
-        let held = appState.sharedWatchlist.records(for: item.symbol).filter { $0.hasPosition }
+        let held = (records ?? appState.sharedWatchlist.records(for: item.symbol)).filter { $0.hasPosition }
         guard !held.isEmpty else { return nil }
         let valuations = held.compactMap {
             PositionValuation(item: $0, quote: quote, basis: appState.settings.positionCostBasis)

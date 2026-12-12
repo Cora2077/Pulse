@@ -673,6 +673,9 @@ final class AppState {
     @discardableResult
     func selectBrokerageAccount(_ id: BrokerageAccountID) -> Bool {
         guard watchlist.selectBrokerageAccount(id) else { return false }
+        // Account changes can also come from the main window while the menu is closed.
+        intradayT.resetSelection()
+        intradayT.recordedFillNotice = nil
         poolBudgets.selectBrokerageAccount(id)
         sectorLimits.selectBrokerageAccount(id)
         pendingPlanAlertTarget = nil
@@ -730,6 +733,23 @@ final class AppState {
     /// hours only, so their charts never get extended-hours wings.
     func showsExtendedHours(for symbol: SymbolID) -> Bool {
         settings.showsUSExtendedHours && symbol.market == .us && !isIndex(symbol)
+    }
+
+    // Holdings belong to one account. Shared groups may span several ledgers.
+    var prefersMenuHoldings = true
+
+    var menuHoldings: [WatchItem] {
+        let portfolio = watchlist.brokeragePortfolio(for: watchlist.activeBrokerageAccountID)
+        return (portfolio.items + portfolio.retainedHistoryItems).filter(\.hasPosition)
+    }
+
+    var showsMenuHoldings: Bool { prefersMenuHoldings && !menuHoldings.isEmpty }
+    var menuQuoteItems: [WatchItem] { showsMenuHoldings ? menuHoldings : sharedWatchlist.items }
+
+    var showsMenuSessionControls: Bool {
+        guard showsMenuHoldings else { return showsUSWatchlistSessionControls }
+        let symbols = menuHoldings.map(\.symbol)
+        return symbols.allSatisfy { $0.market == .us } && symbols.contains { !isIndex($0) }
     }
 
     var showsUSWatchlistSessionControls: Bool {

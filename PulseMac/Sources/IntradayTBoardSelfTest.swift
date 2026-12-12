@@ -185,6 +185,8 @@ enum IntradayTBoardSelfTest {
         try expect(board.snapshot(for: record, quote: nil, now: now).realizedNet == 42, "explicit zero fee resolves the whole row")
         _ = try watchlist.deleteTransaction(stock, id: final.id).get()
         try expect(board.snapshot(for: record, quote: nil, now: now).needsReview, "deleted fill invalidates pairing")
+        board.open(stock, account: account)
+        try expect(board.expandedID == recordID && !board.isAdding, "a broken fill opens for review instead of starting another T")
         board.focusAfterFillEdit(recordID, account: account)
         try expect(!board.showsCompleted && board.editingID == recordID, "changed pairing opens its review row")
         try board.unlink(final.id, from: record, leg: .second)
@@ -238,12 +240,13 @@ enum IntradayTBoardSelfTest {
         board.showsCompleted = false
         board.expandedID = nil
         board.editingID = nil
-        board.pickedIDs = [recordID]
+        board.pickedIDs = []
         let renderTime = Date.now
         quote.timestamp = TradingCalendar.state(of: .sh, at: renderTime) == .regular ? renderTime
             : IntradayTBoardStore.referenceClose(market: .sh, now: renderTime) ?? renderTime
         state.market.apply(quotes: [quote, Quote(symbol: etf, price: 1.030, previousClose: 1.032, timestamp: quote.timestamp)])
         if CommandLine.arguments.contains("--export-render-base64") {
+            try verifyMenu(state: state, stock: stock, at: quote.timestamp)
             try render(state: state, scheme: .light, name: "t-board-light.png")
             try render(state: state, scheme: .dark, name: "t-board-dark.png")
             try board.setEstimateLock(for: recordID, price: exitPrice)
@@ -255,6 +258,74 @@ enum IntradayTBoardSelfTest {
             try render(state: state, scheme: .light, name: "t-board-edit.png")
             try renderGrouping(state: state, symbol: etf)
         }
+    }
+
+    private static func verifyMenu(state: AppState, stock: SymbolID, at time: Date) throws {
+        let board = state.intradayT
+        let store = state.watchlist
+        board.resetSelection()
+        board.isVisible = false
+        let original = store.activeBrokerageAccountID
+        _ = store.enableBrokerageAccounts()
+        try expect(state.selectBrokerageAccount(.financing), "switch to empty demo account")
+        try expect(!state.showsMenuHoldings && state.menuQuoteItems == state.sharedWatchlist.items, "empty account falls back to groups")
+        let group = try require(store.selectedGroupID, "empty account group")
+        store.add(SymbolInfo(symbol: stock, name: "示例股票 A", type: .equity), to: group)
+        store.addTransaction(stock, .init(kind: .buy, price: 9, quantity: 200, date: time, fee: 5))
+        try board.add(account: .financing, symbol: stock, direction: .forward, firstPrice: 9.95, quantity: 200, date: time)
+        let recordID = try require(board.scrollTargetID, "new T for the active account")
+        state.settings.setMenuBarPanelHeight(620)
+        state.settings.watchRowMetricMode = .changePercent
+        let defaults = try require(UserDefaults(suiteName: MainWindowDemo.userDefaultsSuite), "isolated quote preferences")
+        defaults.set(WatchlistOrderMode.manual.rawValue, forKey: "pulse.watchlist.orderMode.v1")
+        let names = ["海风科技", "晨光能源", "远山股份", "云帆材料", "星河电子", "北辰电力", "青禾制造", "江南汽车"]
+        for (index, name) in names.enumerated() {
+            let symbol = SymbolID(market: .sh, code: String(600101 + index))
+            store.add(SymbolInfo(symbol: symbol, name: name, type: .equity), to: group)
+            let base = 12.0 + Double(index * 7)
+            store.addTransaction(symbol, .init(kind: .buy, price: base, quantity: 100, date: time, fee: 5))
+            let direction = index.isMultiple(of: 2) ? 1.0 : -1.0
+            let bars: [Candle] = (0..<48).map { n in
+                let x = Double(n)
+                let delta = direction * (x / 40 + sin(x / 4 + Double(index)) * 0.45 + sin(x * 1.4) * 0.15)
+                let price = base * (1 + delta * 0.02)
+                let date = time.addingTimeInterval((x - 47) * 300 - (n < 24 ? 5400 : 0))
+                return .init(time: date, open: price, high: price, low: price, close: price, volume: 100)
+            }
+            if index == 0 {
+                let sample = bars.map { candle -> Candle in
+                    let value = 10.10 + (bars.last!.close - candle.close) * 0.45
+                    return .init(time: candle.time, open: value, high: value, low: value, close: value, volume: 100)
+                }
+                state.market.apply(sparkline: sample, for: stock)
+            }
+            state.market.apply(sparkline: bars, for: symbol)
+            state.market.apply(quotes: [Quote(symbol: symbol, price: bars.last!.close, previousClose: base, timestamp: time)])
+        }
+        let holdings = state.menuQuoteItems
+        try expect(state.showsMenuHoldings && holdings.count == 9 && holdings.first?.symbol == stock,
+                   "default quotes show only the active account's holdings")
+        let count = board.records(for: store.activeBrokerageAccountID).count
+        try render(state: state, scheme: .dark, name: "menu-quotes-dark.png")
+        try render(state: state, scheme: .light, name: "menu-new.png") { view in
+            try capture(view, name: "menu-quotes.png")
+            try click(in: view, x: 317, y: 135)
+            try expect(board.isVisible && !board.showsCompleted && board.expandedID == recordID && !board.isAdding,
+                       "T opens the matching record")
+            try capture(view, name: "menu-open.png")
+            try click(in: view, x: 270, y: 58)
+            try expect(board.showsCompleted && board.expandedID == nil, "history clears the expanded row")
+            try click(in: view, x: 65, y: 58)
+            try expect(!board.isVisible, "quotes tab returns to holdings")
+            try click(in: view, x: 317, y: 183)
+            try expect(board.isAdding && board.addSymbol == holdings[1].symbol && !board.showsCompleted,
+                       "plus opens a draft with the row symbol")
+            try expect(board.records(for: store.activeBrokerageAccountID).count == count, "navigation never books fills")
+        }
+        board.pickedIDs = [recordID]
+        try expect(state.selectBrokerageAccount(original), "return to the original demo account with the menu closed")
+        try expect(!board.isAdding && board.addSymbol == nil && board.pickedIDs.isEmpty && board.expandedID == nil,
+                   "switching accounts clears the previous draft and selection")
     }
 
     private static func verifyMixedFees() throws {
@@ -348,8 +419,9 @@ enum IntradayTBoardSelfTest {
         try render(state: state, scheme: .light, name: "t-board-grouped-open-light.png")
         try render(state: state, scheme: .dark, name: "t-board-grouped-open-dark.png")
         try render(state: state, scheme: .light, name: "t-board-grouped-return.png") { view in
-            try click(in: view, x: 100, y: 221)
-            try click(in: view, x: 27, y: 111)
+            try click(in: view, x: 100, y: 177)
+            try click(in: view, x: 315, y: 89)
+            try click(in: view, x: 27, y: 120)
             let open = board.records(for: account).filter {
                 !board.snapshot(for: $0, quote: nil, now: now).isCompleted($0)
             }
@@ -425,7 +497,9 @@ enum IntradayTBoardSelfTest {
 
     private static func render(state: AppState, scheme: ColorScheme, name: String,
                                afterLayout: ((NSView) throws -> Void)? = nil) throws {
+        let defaults = try require(UserDefaults(suiteName: MainWindowDemo.userDefaultsSuite), "demo defaults")
         let root = PopoverRootView()
+            .defaultAppStorage(defaults)
             .environment(state)
             .environment(\.pulseHost, .menuBar)
             .environment(\.colorScheme, scheme)
