@@ -51,6 +51,17 @@ enum SelfTest {
         if CommandLine.arguments.contains("--panorama-store-selftest") {
             Task { @MainActor in
                 do {
+                    if CommandLine.arguments.contains("--pause-fuyao-today") {
+                        guard CommandLine.arguments.contains("--main-window-demo"),
+                              !CommandLine.arguments.contains("--capture") else { exit(1) }
+                        await FuyaoProvider().pauseUntilTomorrow()
+                    }
+                    struct Polling: Decodable { let providerPollIntervals: [String: Double]? }
+                    let settings = UserDefaults.standard.data(forKey: "pulse.settings.v1")
+                        .flatMap { try? JSONDecoder().decode(Polling.self, from: $0) }
+                    let diagnostics = FuyaoProvider()
+                    print("PANORAMA quota", await diagnostics.dailyLimitReached, "requests", await diagnostics.todayRequests,
+                          "poll interval", settings?.providerPollIntervals?["fuyao"] ?? 1)
                     if CommandLine.arguments.contains("--capture") {
                         guard let key = ProviderCredentialStore.load(providerID: FuyaoProvider.providerID)?["apiKey"] else {
                             print("PANORAMA no credential"); exit(1)

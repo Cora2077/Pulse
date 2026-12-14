@@ -81,6 +81,44 @@ public actor FuyaoProvider: QuoteProvider {
         }
     }
 
+    private let usageStore: UserDefaults?
+    private var blockedDay: Int?
+    private static let blockedKey = "pulse.fuyao.dailyLimitDay"
+    private static let usageKey = "pulse.fuyao.httpCounts.v1"
+
+    static func shanghaiDay(_ date: Date) -> Int {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+        let parts = calendar.dateComponents([.year, .month, .day], from: date)
+        return parts.year! * 10000 + parts.month! * 100 + parts.day!
+    }
+
+    public var dailyLimitReached: Bool { blockedDay == Self.shanghaiDay(now()) }
+
+    public func pauseUntilTomorrow() {
+        pause(on: Self.shanghaiDay(now()))
+    }
+
+    private func pause(on day: Int) {
+        blockedDay = day
+        usageStore?.set(day, forKey: Self.blockedKey)
+    }
+
+    public var todayRequests: [String: Int] {
+        guard var counts = usageStore?.dictionary(forKey: Self.usageKey) as? [String: Int],
+              counts.removeValue(forKey: "day") == Self.shanghaiDay(now()) else { return [:] }
+        return counts
+    }
+
+    // Record request attempts, not billed units. Never persist keys, URLs or symbols.
+    private func countRequest(_ category: String, day: Int) {
+        guard let usageStore else { return }
+        var counts = usageStore.dictionary(forKey: Self.usageKey) as? [String: Int] ?? [:]
+        if counts["day"] != day { counts = ["day": day] }
+        counts[category, default: 0] += 1
+        usageStore.set(counts, forKey: Self.usageKey)
+    }
+
     private let http: HTTPClient
     private let pacing: RequestPacing
     private let now: @Sendable () -> Date
@@ -96,6 +134,8 @@ public actor FuyaoProvider: QuoteProvider {
     public init(apiKey: String? = nil, http: HTTPClient = HTTPClient()) {
         self.apiKey = apiKey?.isEmpty == true ? nil : apiKey
         self.http = http
+        self.usageStore = .standard
+        self.blockedDay = UserDefaults.standard.integer(forKey: Self.blockedKey)
         self.pacing = .production
         self.now = { Date.now }
     }
@@ -104,10 +144,14 @@ public actor FuyaoProvider: QuoteProvider {
         apiKey: String? = nil,
         http: HTTPClient = HTTPClient(),
         pacing: RequestPacing,
+        usageSuite: String? = nil,
         now: @escaping @Sendable () -> Date = { Date.now }
     ) {
         self.apiKey = apiKey?.isEmpty == true ? nil : apiKey
         self.http = http
+        let store = usageSuite.flatMap { UserDefaults(suiteName: $0) }
+        self.usageStore = store
+        self.blockedDay = store?.integer(forKey: Self.blockedKey)
         self.pacing = pacing
         self.now = now
     }
@@ -383,6 +427,7 @@ public actor FuyaoProvider: QuoteProvider {
     }
 
     private func requireKey() throws -> String {
+        guard !dailyLimitReached else { throw ProviderError.rateLimited }
         guard let apiKey else {
             // Not a source failure: routing normally keeps an unconfigured Fuyao
             // disabled, so this only answers stray direct calls.
@@ -426,6 +471,7 @@ public actor FuyaoProvider: QuoteProvider {
             if let snapshot, overduePanorama == snapshot { overduePanorama = nil }
         }
         while true {
+            guard !dailyLimitReached else { throw ProviderError.rateLimited }
             if let snapshot, overduePanorama == nil, ContinuousClock.now >= deadline {
                 overduePanorama = snapshot
             }
@@ -448,7 +494,25 @@ public actor FuyaoProvider: QuoteProvider {
             }
         }
         lastRequestStart = now()
-        return try await http.get(url, headers: ["X-api-key": key])
+        let day = Self.shanghaiDay(now())
+        let category = snapshot != nil ? "panorama" : isResearch ? "research"
+            : url.path.hasSuffix("/snapshot") ? "quotes" : "referenceAndHistory"
+        countRequest(category, day: day)
+        let data = try await http.get(url, headers: ["X-api-key": key])
+        // 4001 can also be a short throttle. Only the explicit daily refusal
+        // stops all consumers, including those waiting on this actor's pacing.
+        if data.range(of: Data("daily_limited".utf8)) != nil,
+           let refusal = try? JSONDecoder().decode(QuotaResponse.self, from: data),
+           refusal.code == 4001, refusal.message.contains("daily_limited"), self.apiKey == key {
+            pause(on: day)
+            throw ProviderError.rateLimited
+        }
+        return data
+    }
+
+    private struct QuotaResponse: Decodable {
+        let code: Int
+        let message: String
     }
 
     /// A 429 or a quota refusal: retrying into it is the storm the batch stops on.

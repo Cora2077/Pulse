@@ -17,6 +17,7 @@ public actor CompositeProvider: QuoteProvider {
     private var candleCache: [ProviderCandleCacheKey: CacheEntry<[Candle]>] = [:]
     private var delayedStreamLogAt: [String: Date] = [:]
     private var disabledIDs: Set<String>
+    private let conserveFuyao: Bool
     private let cooldown: TimeInterval
     private let searchCacheTTL: TimeInterval
     private let quoteCacheTTL: TimeInterval
@@ -26,6 +27,7 @@ public actor CompositeProvider: QuoteProvider {
 
     public init(providers: [any QuoteProvider],
                 disabledIDs: Set<String> = [],
+                conserveFuyao: Bool = false,
                 cooldown: TimeInterval = 120,
                 searchCacheTTL: TimeInterval = 300,
                 quoteCacheTTL: TimeInterval = 12,
@@ -42,6 +44,7 @@ public actor CompositeProvider: QuoteProvider {
                 searchDeadline: Duration = .seconds(3)) {
         self.providers = providers
         self.disabledIDs = disabledIDs
+        self.conserveFuyao = conserveFuyao
         self.cooldown = cooldown
         self.searchCacheTTL = searchCacheTTL
         self.quoteCacheTTL = quoteCacheTTL
@@ -100,7 +103,20 @@ public actor CompositeProvider: QuoteProvider {
         market: Market,
         covering symbol: SymbolID
     ) -> [any QuoteProvider] {
-        candidates(capability, market: market).filter { $0.covers(symbol) }
+        candidates(capability, market: market).filter {
+            $0.covers(symbol) && (capability != .quotes || usesQuoteSource($0, for: symbol))
+        }
+    }
+
+    // Scheduled quotes (including ETF fan-out) must not silently spend the
+    // research budget when a free source skips a symbol or is cooling down.
+    private func usesQuoteSource(_ provider: any QuoteProvider, for symbol: SymbolID) -> Bool {
+        guard conserveFuyao, provider.descriptor.id == FuyaoProvider.providerID else { return true }
+        let alternative = symbol.sectorIndex == nil ? TencentProvider.providerID : ThsSectorProvider.providerID
+        return !providers.contains {
+            $0.descriptor.id == alternative && !disabledIDs.contains(alternative)
+                && $0.descriptor.supports(.quotes, in: symbol.market) && $0.covers(symbol)
+        }
     }
 
     private func isHealthy(_ id: String) -> Bool {
@@ -162,9 +178,9 @@ public actor CompositeProvider: QuoteProvider {
             // Spelled out: LongbridgeProvider only compiles on macOS, but routing
             // rank must stay identical on every platform the composite runs on.
             if market != .crypto, id == "longbridge" { return 0 }
-            // Official BYOK A-share source: when the user configured a key it
-            // outranks the free endpoints, but never the streaming Longbridge.
-            if market.isChinaA, id == FuyaoProvider.providerID { return 1 }
+            // With conservation enabled, unmetered sources also get first choice
+            // for daily candles and reference names.
+            if market.isChinaA, id == FuyaoProvider.providerID { return conserveFuyao ? 10_000 : 1 }
             if market == .us, id == "yahoo" { return 1 }
             return 100 + (registrationOrder[id] ?? 10_000)
         }
@@ -393,9 +409,9 @@ public actor CompositeProvider: QuoteProvider {
                             .filter { !attemptedIDs.contains($0.descriptor.id) },
                         market: market
                     )
-                    guard let (fallback, batch) = ordered.lazy.compactMap({ provider
+                    guard let (fallback, batch) = ordered.compactMap({ provider
                         -> (any QuoteProvider, [SymbolID])? in
-                        let covered = remaining.filter { provider.covers($0) }
+                        let covered = remaining.filter { provider.covers($0) && self.usesQuoteSource(provider, for: $0) }
                         return covered.isEmpty ? nil : (provider, covered)
                     }).first else {
                         break
@@ -993,9 +1009,7 @@ public actor CompositeProvider: QuoteProvider {
 
         // Health is checked above so a market with every source cooling says so;
         // among healthy sources the quote priority decides, the same order
-        // quotes route by (Longbridge, then Fuyao, then everything else). Without
-        // it a board's daily history fell through the market's generic sources to
-        // Ths (registered last) instead of reaching Fuyao first.
+        // as quotes, respecting the configured quota policy.
         var lastError: (any Error) = ProviderError.symbolNotFound(symbol)
         var singleBarHistory: [Candle]?
         for provider in orderedByQuotePriority(healthy, market: symbol.market) {

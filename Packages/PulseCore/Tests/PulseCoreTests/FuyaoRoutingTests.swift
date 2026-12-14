@@ -164,6 +164,61 @@ struct FuyaoRoutingTests {
         )
     }
 
+    @Test("Daily refusals stop quote and research requests across restarts until Shanghai midnight")
+    func dailyBudget() async throws {
+        let suite = "pulse.test.fuyao." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let stub = FuyaoHTTPStub.install(routes: [:], fallback: .init(body:
+            #"{"code":4001,"message":"User quota exceeded: daily_limited"}"#))
+        let before = try #require(ISO8601DateFormatter().date(from: "2026-12-14T15:59:58Z"))
+        func source(_ at: Date) -> FuyaoProvider {
+            FuyaoProvider(apiKey: "test", http: stub.http, pacing: .init(minInterval: 0, sleepsWhenPaced: true),
+                          usageSuite: suite, now: { at })
+        }
+        let first = source(before)
+        _ = try? await first.panoramaCatalog()
+        #expect(await first.dailyLimitReached)
+        _ = try? await first.quotes(for: [FuyaoFixtures.composite])
+        _ = try? await source(before).hotStocks()
+        #expect(stub.urls.count == 1)
+        #expect(await first.todayRequests == ["panorama": 1])
+        let tomorrow = source(before.addingTimeInterval(3))
+        #expect(await !tomorrow.dailyLimitReached)
+        _ = try? await tomorrow.hotStocks()
+        #expect(stub.urls.count == 2)
+        let counters = defaults.dictionary(forKey: "pulse.fuyao.httpCounts.v1")
+        #expect(counters?["research"] as? Int == 1)
+        #expect(counters?["panorama"] == nil)
+    }
+
+    @Test("Temporary throttles do not consume the whole day")
+    func transientThrottle() async {
+        let stub = FuyaoHTTPStub.install(routes: [:], fallback: .init(body: #"{"code":4001,"message":"slow down"}"#))
+        let source = provider(stub)
+        _ = try? await source.hotStocks()
+        #expect(await !source.dailyLimitReached)
+        _ = try? await source.hotStocks()
+        #expect(stub.urls.count == 2)
+    }
+
+    @Test("Quota-saving routing never fans out ETF polling, even when Tencent fails")
+    func noMeteredPolling() async {
+        let stub = FuyaoHTTPStub.install(routes: [:], fallback: .init(status: 503, body: "offline"))
+        let composite = CompositeProvider(providers: [provider(stub), TencentProvider(http: stub.http), ThsSectorProvider()],
+                                          conserveFuyao: true)
+        let quotes = [FuyaoFixtures.etf, FuyaoFixtures.moutai, FuyaoFixtures.composite]
+        let routes = await composite.quoteRouting(for: quotes + [FuyaoFixtures.bank])
+        #expect(routes["tencent"] == quotes)
+        #expect(routes["ths"] == [FuyaoFixtures.bank])
+        _ = try? await composite.refreshQuotes(for: quotes)
+        #expect(!stub.urls.isEmpty)
+        #expect(!stub.urls.contains { $0.host == "fuyao.aicubes.cn" })
+        #expect(stub.apiKeys.allSatisfy { $0 == nil })
+        await composite.setDisabled(["tencent"])
+        #expect(await composite.quoteRouting(for: quotes)["fuyao"] == quotes)
+    }
+
     private func standardRoutes() -> [String: FuyaoHTTPStub.Reply] {
         [
             "/api/meta/tickers/search?q=600519.SH": .init(body: FuyaoFixtures.search([("600519.SH", "贵州茅台", "a-share")])),

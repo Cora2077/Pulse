@@ -11,6 +11,8 @@ struct FuyaoSetupView: View {
     @Environment(\.pulseHost) private var host
     @Binding var route: PopoverRoute
 
+    @State private var counts: [String: Int] = [:]
+    @State private var exhausted = false
     @State private var apiKey = ""
     @State private var isConnecting = false
     @State private var connectionError: String?
@@ -36,6 +38,7 @@ struct FuyaoSetupView: View {
                     tradingDayCard
                 }
                 accountCard
+                usageCard
             }
             .padding(.horizontal, 16)
             .padding(.bottom, 16)
@@ -49,6 +52,44 @@ struct FuyaoSetupView: View {
         .animation(.snappy(duration: 0.25), value: enabled)
         .softScrollEdgeEffect(for: .all)
         .safeAreaInset(edge: .top, spacing: 0) { header }
+    }
+
+    private var usageCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("本机今日请求").fontWeight(.semibold)
+                Spacer()
+                Text("\(counts.values.reduce(0, +)) 次").fontWeight(.semibold)
+            }
+            if exhausted {
+                Text("扶摇日额度已用完，已暂停至次日").foregroundStyle(.orange)
+            }
+            HStack {
+                requestCount("全景", "panorama")
+                requestCount("报价", "quotes")
+                requestCount("研究", "research")
+                requestCount("资料及历史", "referenceAndHistory")
+            }
+            Text("按上海日期统计，仅计本机发出的请求，实际扣量以扶摇为准。")
+                .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.system(size: 11)).monospacedDigit().padding(12)
+        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 9))
+        .task {
+            guard !appState.isMainWindowDemo else { return }
+            while !Task.isCancelled {
+                counts = await appState.fuyao.todayRequests
+                exhausted = await appState.fuyao.dailyLimitReached
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            }
+        }
+    }
+
+    private func requestCount(_ title: String, _ key: String) -> some View {
+        VStack(spacing: 3) {
+            Text(title).foregroundStyle(.secondary)
+            Text("\(counts[key, default: 0])").fontWeight(.medium)
+        }.frame(maxWidth: .infinity)
     }
 
     private var header: some View {

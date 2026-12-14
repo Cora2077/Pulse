@@ -159,7 +159,7 @@ final class AppState {
         if fuyaoKey == nil { disabledIDs.insert(FuyaoProvider.providerID) }
         if isOfflinePreview { disabledIDs.formUnion(providers.map { $0.descriptor.id }) }
         let provider = CompositeProvider(providers: providers,
-                                         disabledIDs: disabledIDs)
+                                         disabledIDs: disabledIDs, conserveFuyao: true)
         self.settings = settings
         self.onboarding = onboarding
         self.watchlist = watchlist

@@ -55,6 +55,12 @@ final class PanoramaData {
     }
 
     func capture(_ provider: FuyaoProvider) async throws -> PanoramaFrame {
+        // A restart or a second capture in the same minute must not buy
+        // another full snapshot that the immutable archive would discard.
+        if let saved = try await archive.read(day: PanoramaTime.day(.now), latestOnly: true).1.last,
+           Int(saved.date.timeIntervalSince1970 / 60) == Int(Date.now.timeIntervalSince1970 / 60) {
+            return saved
+        }
         // Keep subsecond request pacing accurate while the menu bar is closed.
         let activity = ProcessInfo.processInfo.beginActivity(
             options: .userInitiatedAllowingIdleSystemSleep, reason: "A 股全景分钟快照")
@@ -73,7 +79,9 @@ final class PanoramaData {
             while !Task.isCancelled {
                 guard let app else { return }
                 if UserDefaults.standard.bool(forKey: Self.enabledKey), PanoramaTime.collecting(.now) {
-                    if app.fuyaoResearchAvailable && app.folderSync.isConfigured {
+                    if await app.fuyao.dailyLimitReached {
+                        collectorStatus = "扶摇今日额度已用完，次日恢复"
+                    } else if app.fuyaoResearchAvailable && app.folderSync.isConfigured {
                         do {
                             let saved = try await capture(app.fuyao)
                             collectorStatus = "最近采集 " + PanoramaTime.clock(saved.date)
@@ -111,7 +119,18 @@ final class PanoramaData {
            PanoramaTime.day(last.date) == PanoramaTime.day(recent.date) { history.append(recent) }
         if !history.isEmpty { frames = history }
         let active = PanoramaTime.collecting(.now)
-        if app.fuyaoResearchAvailable && (history.isEmpty || (active && Date.now.timeIntervalSince(history.last?.date ?? .distantPast) > 90)) {
+        let stale = Date.now.timeIntervalSince(history.last?.date ?? .distantPast) > 90
+        // In a shared setup the scheduled collector is the only writer. A slow
+        // sync, opening the panel or scrubbing back to live must never re-fetch.
+        if await app.fuyao.dailyLimitReached, history.isEmpty || (active && stale) {
+            status = "扶摇今日额度已用完，次日恢复"
+            return
+        }
+        if app.folderSync.isConfigured {
+            status = notice ?? (history.isEmpty ? "等待共享快照" : nil)
+            return
+        }
+        if app.fuyaoResearchAvailable && (history.isEmpty || (active && stale)) {
             do {
                 let live = try await fetch(app.fuyao)
                 guard !Task.isCancelled else { return }
