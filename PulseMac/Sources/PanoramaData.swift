@@ -41,8 +41,7 @@ final class PanoramaData {
         lastAttempt = .now
         let task = Task { () throws -> PanoramaFrame in
             if catalog.map({ PanoramaTime.day($0.2) }) != PanoramaTime.day(.now) {
-                let industries = try await provider.boardCatalog(industry: true).value
-                let concepts = try await provider.boardCatalog(industry: false).value
+                let (industries, concepts) = try await provider.panoramaCatalog()
                 catalog = (industries, concepts, Date())
             }
             guard let catalog else { throw ProviderError.badResponse("no catalog") }
@@ -56,6 +55,10 @@ final class PanoramaData {
     }
 
     func capture(_ provider: FuyaoProvider) async throws -> PanoramaFrame {
+        // Keep subsecond request pacing accurate while the menu bar is closed.
+        let activity = ProcessInfo.processInfo.beginActivity(
+            options: .userInitiatedAllowingIdleSystemSleep, reason: "A 股全景分钟快照")
+        defer { ProcessInfo.processInfo.endActivity(activity) }
         let frame = try await fetch(provider)
         guard abs(frame.date.timeIntervalSinceNow) < 90, PanoramaTime.collecting(frame.date) else {
             throw ProviderError.badResponse("market timestamp outside capture window")

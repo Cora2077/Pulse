@@ -34,9 +34,23 @@ extension FuyaoProvider {
         let item: [SnapshotItem]
     }
 
+    public func panoramaCatalog() async throws -> ([FuyaoBoard], [FuyaoBoard]) {
+        try await Self.$panoramaRequest.withValue(true) {
+            let industries = try await boardCatalog(industry: true).value
+            let concepts = try await boardCatalog(industry: false).value
+            return (industries, concepts)
+        }
+    }
+
     /// Take the oldest upstream time across the batches. No partial page is
     /// extrapolated to a market-wide advance/decline count.
     public func panorama(industries: [FuyaoBoard], concepts: [FuyaoBoard]) async throws -> PanoramaFrame {
+        try await Self.$panoramaRequest.withValue(true) {
+            try await panoramaBatches(industries: industries, concepts: concepts)
+        }
+    }
+
+    private func panoramaBatches(industries: [FuyaoBoard], concepts: [FuyaoBoard]) async throws -> PanoramaFrame {
         let benchmarks = ["000001.SH":"上证指数","399001.SZ":"深证成指","000016.SH":"上证50","000300.SH":"沪深300",
                           "000905.SH":"中证500","000852.SH":"中证1000","000688.SH":"科创50","399006.SZ":"创业板指"]
         var catalog = benchmarks.mapValues { ($0, 2) }

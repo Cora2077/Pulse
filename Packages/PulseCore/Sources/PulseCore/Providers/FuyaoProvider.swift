@@ -89,6 +89,8 @@ public actor FuyaoProvider: QuoteProvider {
     private var metaFailures: [String: Date] = [:]
     private var lastRequestStart: Date?
     private var activeQuoteOperations = 0
+    @TaskLocal static var panoramaRequest = false
+    private var overduePanorama: UUID?
     var fundHoldingCodeCache: [String: (code: String, resolvedAt: Date)] = [:]
 
     public init(apiKey: String? = nil, http: HTTPClient = HTTPClient()) {
@@ -416,11 +418,19 @@ public actor FuyaoProvider: QuoteProvider {
     /// behind for the next one to wait out.
     private func fetch(_ url: URL, key: String, isResearch: Bool = false) async throws -> Data {
         try Task.checkCancellation()
+        // A minute snapshot needs multiple batches within one timestamp window.
+        // After yielding to quotes for 750 ms, take one slot at the usual pace.
+        let snapshot = isResearch && Self.panoramaRequest ? UUID() : nil
+        let deadline = ContinuousClock.now + .milliseconds(750)
+        defer {
+            if let snapshot, overduePanorama == snapshot { overduePanorama = nil }
+        }
         while true {
-            // Research yields the next slot to an in-flight quote operation,
-            // including its metadata/fund fan-out. It never queues ahead of
-            // every-second quotes merely because a large board was opened.
-            if isResearch, activeQuoteOperations > 0 {
+            if let snapshot, overduePanorama == nil, ContinuousClock.now >= deadline {
+                overduePanorama = snapshot
+            }
+            let waiting = overduePanorama.map { $0 != snapshot } ?? (isResearch && activeQuoteOperations > 0)
+            if waiting {
                 try await Task.sleep(for: .milliseconds(25))
                 try Task.checkCancellation()
                 continue
