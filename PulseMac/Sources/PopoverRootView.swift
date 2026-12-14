@@ -114,7 +114,7 @@ struct PopoverRootView: View {
     private static let minListHeight: CGFloat = 220
     private static let maxHeight: CGFloat = 600
     private static let searchHeight: CGFloat = 480
-    private static let listChromeHeight: CGFloat = 143
+    private static let listChromeHeight: CGFloat = 171
     /// The brand-and-actions row plus the stack spacing below it.
     private static let headerRowHeight: CGFloat = 33
     private static let listRowHeight: CGFloat = 48

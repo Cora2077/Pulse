@@ -552,6 +552,17 @@ final class IntradayTBoardStore {
         }
     }
 
+    // Tencent can timestamp the closing snapshot well after 15:00.
+    // Match the close's Shanghai date, including across weekends and holidays.
+    private static func isReferenceStamp(_ stamp: Date, close: Date) -> Bool {
+        let offset = stamp.timeIntervalSince(close)
+        guard offset >= -120 else { return false }
+        if marketCalendar.component(.hour, from: close) == 15 {
+            return marketCalendar.isDate(stamp, inSameDayAs: close)
+        }
+        return offset <= 120
+    }
+
     // The board only supports Shanghai and Shenzhen. A break does not make
     // a stale intraday tick current again. Anchor to the last trading close.
     static func referenceClose(market: Market, now: Date) -> Date? {
@@ -580,7 +591,7 @@ final class IntradayTBoardStore {
             } else if TradingCalendar.state(of: record.symbol.market, at: now) == .regular {
                 result.quoteStatus = age <= 120 && quote.marketState != .closed ? .live : .stale
             } else if let close = Self.referenceClose(market: record.symbol.market, now: now),
-                      (-120...120).contains(quote.timestamp.timeIntervalSince(close)) {
+                      Self.isReferenceStamp(quote.timestamp, close: close) {
                 result.quoteStatus = .reference
             } else {
                 result.quoteStatus = .stale

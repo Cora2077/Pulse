@@ -52,6 +52,22 @@ enum IntradayTBoardSelfTest {
         try expect(board.snapshot(for: record, quote: quote, now: lunch).quoteStatus == .reference, "morning close")
         quote.timestamp = now.addingTimeInterval(4 * 86400 + 16200)
         try expect(board.snapshot(for: record, quote: quote, now: saturday).quoteStatus == .reference, "Friday close")
+        let fridayClose = quote.timestamp
+        let monday = fridayClose.addingTimeInterval(3 * 86400 - 6 * 3600)
+        for minutes in [75, 95] {
+            quote.timestamp = fridayClose.addingTimeInterval(Double(minutes * 60))
+            for check in [fridayClose.addingTimeInterval(7 * 3600), saturday, monday] {
+                let reference = board.snapshot(for: record, quote: quote, now: check)
+                try expect(reference.quoteStatus == .reference && reference.estimatedGross == 40
+                           && reference.estimatedNet == 30, "late Friday snapshot supports pre-open estimates")
+            }
+        }
+        try expect(board.snapshot(for: record, quote: quote, now: monday.addingTimeInterval(900)).quoteStatus == .stale,
+                   "opening auction requires a fresh quote")
+        quote.timestamp = fridayClose.addingTimeInterval(-86400 + 4500)
+        try expect(board.snapshot(for: record, quote: quote, now: monday).quoteStatus == .stale,
+                   "Thursday close cannot stand in for Friday")
+        quote.timestamp = fridayClose
         quote.sourceDelay = 900
         try expect(board.snapshot(for: record, quote: quote, now: saturday).quoteStatus == .stale, "delayed close")
         quote.sourceDelay = nil
@@ -245,6 +261,10 @@ enum IntradayTBoardSelfTest {
         let renderTime = Date.now
         quote.timestamp = TradingCalendar.state(of: .sh, at: renderTime) == .regular ? renderTime
             : IntradayTBoardStore.referenceClose(market: .sh, now: renderTime) ?? renderTime
+        if IntradayTBoardStore.marketCalendar.component(.hour, from: quote.timestamp) == 15,
+           renderTime.timeIntervalSince(quote.timestamp) >= 4500 {
+            quote.timestamp.addTimeInterval(4500)
+        }
         state.market.apply(quotes: [quote, Quote(symbol: etf, price: 1.030, previousClose: 1.032, timestamp: quote.timestamp)])
         if CommandLine.arguments.contains("--export-render-base64") {
             try verifyMenu(state: state, stock: stock, at: quote.timestamp)
@@ -310,7 +330,14 @@ enum IntradayTBoardSelfTest {
         try render(state: state, scheme: .dark, name: "menu-quotes-dark.png")
         try render(state: state, scheme: .light, name: "menu-new.png") { view in
             try capture(view, name: "menu-quotes.png")
-            try click(in: view, x: 317, y: 135)
+            let firstGroup = try require(state.sharedWatchlist.groups.first, "first shared group")
+            try click(in: view, x: 76, y: 93)
+            try expect(!state.showsMenuHoldings && state.sharedWatchlist.selectedGroupID == firstGroup.id,
+                       "one click selects the first shared group")
+            try capture(view, name: "menu-group.png")
+            try click(in: view, x: 30, y: 93)
+            try expect(state.showsMenuHoldings, "one click returns to holdings")
+            try click(in: view, x: 317, y: 163)
             try expect(board.isVisible && !board.showsCompleted && board.expandedID == recordID && !board.isAdding,
                        "T opens the matching record")
             try capture(view, name: "menu-open.png")
@@ -318,7 +345,7 @@ enum IntradayTBoardSelfTest {
             try expect(board.showsCompleted && board.expandedID == nil, "history clears the expanded row")
             try click(in: view, x: 65, y: 58)
             try expect(!board.isVisible, "quotes tab returns to holdings")
-            try click(in: view, x: 317, y: 183)
+            try click(in: view, x: 317, y: 211)
             try expect(board.isAdding && board.addSymbol == holdings[1].symbol && !board.showsCompleted,
                        "plus opens a draft with the row symbol")
             try expect(board.records(for: store.activeBrokerageAccountID).count == count, "navigation never books fills")

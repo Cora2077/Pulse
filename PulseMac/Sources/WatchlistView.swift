@@ -551,35 +551,88 @@ struct WatchlistView: View {
         .background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 8))
     }
 
-    private var quoteHeader: some View {
+    private enum QuoteGroup: Hashable {
+        case holdings
+        case shared(UUID)
+    }
+
+    private func groupButton(_ title: String, id: QuoteGroup, selected: QuoteGroup,
+                             action: @escaping () -> Void) -> some View {
+        let active = id == selected
+        return Button {
+            // A group switch replaces the whole list, including when leaving holdings.
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { action() }
+        } label: {
+            Text(title)
+                .font(.system(size: 12, weight: active ? .semibold : .medium))
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 8)
+                .frame(height: 24)
+                .foregroundStyle(active ? Color.accentColor : Color.primary.opacity(0.78))
+                .background(active ? Color.accentColor.opacity(0.14) : Color.clear, in: Capsule())
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .id(id)
+    }
+
+    private var quoteGroups: some View {
         let shared = appState.sharedWatchlist
         let holdings = MainWorkspacePage.copy("持仓", "Holdings")
-        let groupTitle = shared.selectedGroup?.name ?? MainWorkspacePage.copy("自选", "Watchlist")
-        let sharedTitle = groupTitle == holdings ? MainWorkspacePage.copy("自选 · ", "Watchlist · ") + groupTitle : groupTitle
-        return HStack(spacing: 6) {
-            if editingGroups {
-                WatchlistGroupBar(isDisabled: isReordering, usesGlass: host == .menuBar, onSelect: selectGroup)
-                Button(PulseLocalization.localizedString("action.done")) { editingGroups = false }
-                    .buttonStyle(.plain)
-            } else {
-                Menu {
-                    Button(holdings) { appState.prefersMenuHoldings = true }
+        let selected: QuoteGroup = appState.showsMenuHoldings ? .holdings
+            : shared.selectedGroupID.map(QuoteGroup.shared) ?? .holdings
+        let manage = MainWorkspacePage.copy("管理分组", "Manage groups")
+        return HStack(spacing: 4) {
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 2) {
+                        groupButton(holdings, id: .holdings, selected: selected) {
+                            appState.prefersMenuHoldings = true
+                        }
                         .disabled(appState.menuHoldings.isEmpty)
-                    Divider()
-                    ForEach(shared.groups) { group in
-                        Button(MainWorkspacePage.copy("自选 · ", "Watchlist · ") + group.name) { selectGroup(group.id) }
+                        ForEach(shared.groups) { group in
+                            let title = group.name == holdings ? MainWorkspacePage.copy("自选 · ", "Watchlist · ") + group.name : group.name
+                            groupButton(title, id: .shared(group.id), selected: selected) { selectGroup(group.id) }
+                        }
                     }
-                    Divider()
-                    Button(MainWorkspacePage.copy("管理分组…", "Manage groups…")) {
-                        appState.prefersMenuHoldings = false
-                        editingGroups = true
-                    }
-                } label: {
-                    Text(appState.showsMenuHoldings ? holdings : sharedTitle)
-                        .lineLimit(1)
                 }
-                .menuStyle(.borderlessButton)
-                .disabled(isReordering)
+                .onChange(of: selected, initial: true) { _, selection in proxy.scrollTo(selection) }
+            }
+            Button {
+                appState.prefersMenuHoldings = false
+                editingGroups = true
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.system(size: 14))
+                    .frame(width: 26, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(manage)
+            .accessibilityLabel(manage)
+        }
+        .disabled(isReordering)
+        .frame(height: 26)
+    }
+
+    private var quoteHeader: some View {
+        VStack(spacing: 2) {
+            if editingGroups {
+                HStack(spacing: 6) {
+                    WatchlistGroupBar(isDisabled: isReordering, usesGlass: host == .menuBar, onSelect: selectGroup)
+                    Button(PulseLocalization.localizedString("action.done")) { editingGroups = false }
+                        .buttonStyle(.plain)
+                }
+                .frame(height: 26)
+            } else {
+                quoteGroups
+            }
+            HStack(spacing: 6) {
+                Text(MainWorkspacePage.copy("证券", "Symbol"))
                 Spacer(minLength: 0)
                 Text(MainWorkspacePage.copy("最新价", "Last")).frame(width: 62, alignment: .trailing)
                 Button(appState.settings.watchRowMetricMode.displayName) {
@@ -591,10 +644,10 @@ struct WatchlistView: View {
                 .frame(width: 64, alignment: .trailing)
                 Text(isReordering ? "" : MainWorkspacePage.copy("做 T", "T")).frame(width: 28)
             }
+            .frame(height: 22)
         }
         .font(.system(size: 11, weight: .medium))
         .foregroundStyle(.secondary)
-        .frame(height: 22)
     }
 
     private var openRecords: [IntradayTRecord] {

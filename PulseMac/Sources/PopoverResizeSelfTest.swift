@@ -110,10 +110,12 @@ enum PopoverResizeSelfTest {
         expect(state.intradayT.isVisible && state.intradayT.showsCompleted, "T history tab")
         click(65, 58)
         expect(!state.intradayT.isVisible, "Quotes tab")
-        state.prefersMenuHoldings = false
-        state.sharedWatchlist.selectGroup(second)
-        settle(hosting)
-        click(53, 135)
+        _ = capture(hosting, name: "menu-groups.png")
+        click(151, 93)
+        expect(!state.showsMenuHoldings && state.sharedWatchlist.selectedGroupID == second,
+               "A single click selects the index group beside a group named Holdings")
+        _ = capture(hosting, name: "menu-index.png")
+        click(53, 163)
         expect(route == .detail(symbol), "A watchlist row must still open the instrument after changing groups")
     }
 
