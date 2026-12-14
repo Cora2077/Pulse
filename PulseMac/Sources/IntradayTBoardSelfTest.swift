@@ -5,10 +5,11 @@ import SwiftUI
 
 @MainActor
 enum IntradayTBoardSelfTest {
-    static func run() throws {
+    static func run(panorama: [PanoramaFrame] = []) throws {
         try verifySync()
         try verifyMixedFees()
         let state = AppState()
+        state.panorama.frames = panorama
         let board = state.intradayT
         let watchlist = state.watchlist
         let account = watchlist.activeBrokerageAccountID
@@ -353,6 +354,17 @@ enum IntradayTBoardSelfTest {
         try expect(state.showsMenuHoldings && holdings.count == 9 && holdings.first?.symbol == stock,
                    "default quotes show only the active account's holdings")
         let count = board.records(for: store.activeBrokerageAccountID).count
+        if CommandLine.arguments.contains("--panorama-preview") {
+            try expect(!state.panorama.frames.isEmpty, "read shared market snapshots")
+            state.panorama.visible = true
+            try render(state: state, scheme: .light, name: "panorama-replay.png") { view in
+                try capture(view, name: "panorama.png")
+                try click(in: view, x: 110, y: 157)
+                try capture(view, name: "panorama-rotation.png")
+            }
+            try render(state: state, scheme: .dark, name: "panorama-dark.png")
+            state.panorama.visible = false
+        }
         try render(state: state, scheme: .light, name: "t-fees.png", route: .settings) { view in
             try capture(view, name: "t-fees-closed.png")
             try click(in: view, x: 34, y: 237)

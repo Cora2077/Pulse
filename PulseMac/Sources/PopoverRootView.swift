@@ -657,7 +657,7 @@ struct PopoverRootView: View {
         case .list:
             // The search panel needs room for results/recents regardless of list size.
             if searchSession.isActive { return Self.searchHeight }
-            if appState.intradayT.isVisible { return Self.maxHeight }
+            if appState.intradayT.isVisible || appState.panorama.visible { return Self.maxHeight }
             let content = listChromeHeight + CGFloat(appState.menuQuoteItems.count) * Self.listRowHeight
             let minimum = appState.menuQuoteItems.isEmpty ? Self.minHeight : Self.minListHeight
             return min(max(content, minimum), Self.maxHeight)

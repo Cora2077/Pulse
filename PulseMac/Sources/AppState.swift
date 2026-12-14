@@ -19,6 +19,7 @@ final class AppState {
     let watchlist: WatchlistStore
     let sharedWatchlist: SharedWatchlist
     let intradayT: IntradayTBoardStore
+    let panorama = PanoramaData()
     let folderSync: FolderSyncController
     @ObservationIgnored private(set) var cloudSync: MacCloudSyncBinding?
     private(set) var cloudSyncConfigurationError: String?
@@ -273,6 +274,7 @@ final class AppState {
                 }
             }
             if cloudSync == nil { folderSync.start() }
+            panorama.start(self)
         }
         if !isOfflinePreview { startRotation() }
         if !isOfflinePreview { startMenuBarClock() }
@@ -743,7 +745,16 @@ final class AppState {
         return (portfolio.items + portfolio.retainedHistoryItems).filter(\.hasPosition)
     }
 
-    var showsMenuHoldings: Bool { prefersMenuHoldings && !menuHoldings.isEmpty }
+    // A hand-maintained holdings group wins across accounts, including
+    // when an old, unassigned portfolio still has nonzero quantities.
+    var offersMenuHoldings: Bool {
+        !sharedWatchlist.groups.contains {
+            let name = $0.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return name == "持仓" || name.caseInsensitiveCompare("Holdings") == .orderedSame
+        } && !menuHoldings.isEmpty
+    }
+
+    var showsMenuHoldings: Bool { prefersMenuHoldings && offersMenuHoldings }
     var menuQuoteItems: [WatchItem] { showsMenuHoldings ? menuHoldings : sharedWatchlist.items }
 
     var showsMenuSessionControls: Bool {

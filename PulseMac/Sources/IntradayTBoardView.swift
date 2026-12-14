@@ -132,6 +132,24 @@ struct IntradayTBoardView: View {
         .padding(.horizontal, 12)
         .padding(.bottom, 4)
         .controlSize(.small)
+        // Warm only the visible open lots. Expanded charts join these same
+        // in-flight requests, and cached rows need no additional network calls.
+        .task(id: visible.map(\.id)) {
+            guard !board.showsCompleted, !appState.isMainWindowDemo else { return }
+            try? await Task.sleep(for: .milliseconds(250))
+            var seen = Set<SymbolID>()
+            for row in visible.prefix(8) {
+                guard !Task.isCancelled else { return }
+                let symbol = row.record.symbol
+                guard seen.insert(symbol).inserted, !row.snapshot.needsReview else { continue }
+                if appState.market.sparklines[symbol]?.isEmpty != false {
+                    _ = await appState.detailMarketData.loadCandles(symbol: symbol, period: .minute1, count: 1200)
+                }
+                if !Task.isCancelled, row.snapshot.firstDate < IntradayTBoardStore.marketCalendar.startOfDay(for: now) {
+                    _ = await appState.detailMarketData.loadCandles(symbol: symbol, period: .day, count: 500)
+                }
+            }
+        }
         .onChange(of: isManaging) { _, managing in
             if !managing { board.pickedIDs.removeAll() }
         }

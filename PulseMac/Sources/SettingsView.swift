@@ -62,6 +62,7 @@ struct SettingsView: View {
     @Binding var route: PopoverRoute
     @StateObject private var softwareUpdate = SoftwareUpdateController.shared
     @State private var diagnosticsFeedback: ShareFeedback?
+    @AppStorage(PanoramaData.enabledKey) private var collectsPanorama = false
 
     var body: some View {
         @Bindable var settings = appState.settings
@@ -90,6 +91,18 @@ struct SettingsView: View {
                 } footer: {
                     Text(tCopy("按账户和品种设置，用于估算净盈亏，不影响已录入的成交费用。",
                                  "Set fees by account and security. Recorded fill fees stay unchanged."))
+                }
+
+                Section {
+                    Toggle("在这台 Mac 采集全景", isOn: $collectsPanorama)
+                    if collectsPanorama {
+                        Text(appState.panorama.collectorStatus ?? "等待交易时段")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("A 股全景")
+                } footer: {
+                    Text("只在一台 Mac 开启。FFF 运行时每分钟采集一次，保存到同步文件夹。")
                 }
 
                 Section("计划提醒") {

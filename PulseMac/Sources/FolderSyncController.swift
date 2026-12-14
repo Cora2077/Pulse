@@ -117,7 +117,7 @@ private enum FolderSyncFileIO {
 
     /// A no-op unless the file provider still holds the content. The download
     /// runs in the background, so this pass may still fail to read the file.
-    private static func requestDownload(of url: URL) {
+    fileprivate static func requestDownload(of url: URL) {
         try? FileManager.default.startDownloadingUbiquitousItem(at: url)
     }
 
@@ -140,7 +140,7 @@ private enum FolderSyncFileIO {
         }
     }
 
-    private static func withFolder<T>(bookmark: Data, _ body: (URL, Data?) throws -> T) throws -> T {
+    fileprivate static func withFolder<T>(bookmark: Data, _ body: (URL, Data?) throws -> T) throws -> T {
         var stale = false
         let folder = try URL(
             resolvingBookmarkData: bookmark,
@@ -193,7 +193,7 @@ private enum FolderSyncFileIO {
         }
     }
 
-    private static func coordinatedContents(of folder: URL) throws -> [URL] {
+    fileprivate static func coordinatedContents(of folder: URL) throws -> [URL] {
         let coordinator = NSFileCoordinator(filePresenter: nil)
         var coordinationError: NSError?
         var result: Result<[URL], Error>?
@@ -209,7 +209,7 @@ private enum FolderSyncFileIO {
         return try result.get()
     }
 
-    private static func coordinatedRead(_ url: URL) throws -> Data {
+    fileprivate static func coordinatedRead(_ url: URL) throws -> Data {
         let coordinator = NSFileCoordinator(filePresenter: nil)
         var coordinationError: NSError?
         var result: Result<Data, Error>?
@@ -947,5 +947,66 @@ extension FolderSyncController {
                               local: allocation(c.local), remote: allocation(c.remote)))
         }
         return .init(id: peerID, rows: rows)
+    }
+}
+
+/// Minute files are independent of the ledger and its merge protocol. The
+/// designated collecting Mac is the sole writer. A reader caches decoded frames.
+actor PanoramaArchive {
+    private var cache: [String: PanoramaFrame] = [:]
+    private var cacheDay = ""
+    private var scope: Data?
+    private let manager = FileManager.default
+
+    private func access<T>(_ body: (URL) throws -> T) throws -> T {
+        guard let bookmark = UserDefaults.standard.data(forKey: "pulse.folderSync.bookmark.v1") else {
+            throw FolderSyncError.folderUnavailable
+        }
+        if scope != bookmark { cache.removeAll(); scope = bookmark }
+        return try FolderSyncFileIO.withFolder(bookmark: bookmark) { folder, _ in
+            let root = folder.appendingPathComponent("FFF-Panorama-v1", isDirectory: true)
+            return try body(root)
+        }
+    }
+
+    func save(_ frame: PanoramaFrame) throws {
+        try access { root in
+            let day = root.appendingPathComponent(PanoramaTime.day(frame.date), isDirectory: true)
+            try manager.createDirectory(at: day, withIntermediateDirectories: true)
+            let file = day.appendingPathComponent("\(Int(frame.date.timeIntervalSince1970 / 60)).plist")
+            guard !manager.fileExists(atPath: file.path) else { return }
+            let encoder = PropertyListEncoder()
+            encoder.outputFormat = .binary
+            try encoder.encode(frame).write(to: file, options: .atomic)
+        }
+    }
+
+    func read(day: String?, latestOnly: Bool = false) throws -> ([String], [PanoramaFrame]) {
+        try access { root in
+            guard manager.fileExists(atPath: root.path) else { return ([], []) }
+            let days = try FolderSyncFileIO.coordinatedContents(of: root).map(\.lastPathComponent)
+                .filter { $0.wholeMatch(of: #/[0-9]{4}-[0-9]{2}-[0-9]{2}/#) != nil }.sorted(by: >)
+            guard let key = day ?? days.first, days.contains(key) else { return (days, []) }
+            if cacheDay != key { cache.removeAll(); cacheDay = key }
+            let files = try FolderSyncFileIO.coordinatedContents(of: root.appendingPathComponent(key))
+            for file in files.sorted(by: { $0.lastPathComponent > $1.lastPathComponent }) {
+                let name = file.lastPathComponent
+                if name.hasPrefix("."), name.hasSuffix(".plist.icloud") {
+                    let real = String(name.dropFirst().dropLast(7))
+                    FolderSyncFileIO.requestDownload(of: file.deletingLastPathComponent().appendingPathComponent(real))
+                    continue
+                }
+                guard name.hasSuffix(".plist"), cache[name] == nil, cache.count < 300,
+                      let data = try? FolderSyncFileIO.coordinatedRead(file), data.count < 2_000_000,
+                      let frame = try? PropertyListDecoder().decode(PanoramaFrame.self, from: data),
+                      frame.date.timeIntervalSince1970.isFinite, PanoramaTime.day(frame.date) == key,
+                      !frame.boards.isEmpty, frame.boards.count < 3000,
+                      frame.boards.allSatisfy({ $0.turnover.isFinite && $0.turnover >= 0 && $0.change.isFinite }),
+                      Set(frame.boards.map(\.id)).count == frame.boards.count else { continue }
+                cache[name] = frame
+                if latestOnly { break }
+            }
+            return (days, cache.values.sorted { $0.date < $1.date })
+        }
     }
 }

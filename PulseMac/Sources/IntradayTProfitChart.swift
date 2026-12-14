@@ -95,20 +95,45 @@ struct IntradayTProfitChart: View {
             .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 7))
             .task(id: request) {
                 loaded = false
-                history = []
+                let symbol = record.symbol
                 let calendar = IntradayTBoardStore.marketCalendar
-                var days: [Candle] = []
+                let loader = appState.detailMarketData
+                let cache = appState.market
+                var minutes = cache.cachedCandles(for: .init(symbol: symbol, period: .minute1), maxAge: .infinity) ?? []
+                var days = cache.cachedCandles(for: .init(symbol: symbol, period: .day), maxAge: .infinity) ?? []
+                @MainActor func draw() {
+                    let spark = cache.sparklines[symbol] ?? []
+                    let bars = (spark.last?.time ?? .distantPast) > (minutes.last?.time ?? .distantPast)
+                        ? minutes + spark : (minutes.isEmpty ? spark : minutes)
+                    history = series.history(minutes: bars, days: days, now: .now)
+                }
+                draw()
                 var lastDay: Date?
                 while !Task.isCancelled {
                     let today = calendar.startOfDay(for: .now)
-                    let minutes = await appState.detailMarketData.loadCandles(symbol: record.symbol, period: .minute1, count: 1200)
-                    guard !Task.isCancelled else { return }
-                    if snapshot.firstDate < today, lastDay != today {
-                        days = await appState.detailMarketData.loadCandles(symbol: record.symbol, period: .day, count: 500)
-                        guard !Task.isCancelled else { return }
-                        if !days.isEmpty { lastDay = today }
+                    await withTaskGroup(of: (CandlePeriod, [Candle]).self) { group in
+                        group.addTask {
+                            (.minute1, await loader.loadCandles(symbol: symbol, period: .minute1, count: 1200))
+                        }
+                        if snapshot.firstDate < today, lastDay != today {
+                            group.addTask {
+                                (.day, await loader.loadCandles(symbol: symbol, period: .day, count: 500))
+                            }
+                        }
+                        for await (period, bars) in group {
+                            guard !Task.isCancelled, !bars.isEmpty else { continue }
+                            if period == .day {
+                                lastDay = today
+                                guard bars != days else { continue }
+                                days = bars
+                            } else {
+                                guard bars != minutes else { continue }
+                                minutes = bars
+                            }
+                            draw()
+                        }
                     }
-                    history = series.history(minutes: minutes, days: days, now: .now)
+                    guard !Task.isCancelled else { return }
                     loaded = true
                     if snapshot.exitDate != nil { return }
                     repeat {

@@ -72,9 +72,12 @@ struct WatchlistView: View {
 
             ZStack {
                 baseContent
-                    .opacity(searchSession.isActive || appState.intradayT.isVisible ? 0 : 1)
-                    .allowsHitTesting(!searchSession.isActive && !appState.intradayT.isVisible)
-                    .accessibilityHidden(searchSession.isActive || appState.intradayT.isVisible)
+                    .opacity(searchSession.isActive || currentPage != .quotes ? 0 : 1)
+                    .allowsHitTesting(!searchSession.isActive && currentPage == .quotes)
+                    .accessibilityHidden(searchSession.isActive || currentPage != .quotes)
+                if currentPage == .panorama && !searchSession.isActive {
+                    PanoramaView()
+                }
                 if appState.intradayT.isVisible {
                     IntradayTBoardView(route: $route)
                         .opacity(searchSession.isActive ? 0 : 1)
@@ -97,10 +100,12 @@ struct WatchlistView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .softScrollEdgeEffect(for: .all)
 
-            bottomBar
+            if currentPage != .panorama {
+                bottomBar
                 .frame(height: 30)
                 .opacity(searchSession.isActive ? 0 : 1)
                 .allowsHitTesting(!searchSession.isActive)
+            }
         }
         // Every enter/exit path (adjust action, Done, sort menu, group switch) funnels
         // through this one state, so the quote-write hold can't leak in either direction.
@@ -483,10 +488,11 @@ struct WatchlistView: View {
     }
 
     private enum Page: CaseIterable {
-        case quotes, open, history
+        case quotes, panorama, open, history
 
         var title: String {
             switch self {
+            case .panorama: MainWorkspacePage.copy("全景", "Market")
             case .quotes: MainWorkspacePage.copy("行情", "Quotes")
             case .open: MainWorkspacePage.copy("做 T", "Open T")
             case .history: MainWorkspacePage.copy("T 记录", "History")
@@ -495,7 +501,7 @@ struct WatchlistView: View {
     }
 
     private var currentPage: Page {
-        guard appState.intradayT.isVisible else { return .quotes }
+        guard appState.intradayT.isVisible else { return appState.panorama.visible ? .panorama : .quotes }
         return appState.intradayT.showsCompleted ? .history : .open
     }
 
@@ -505,7 +511,8 @@ struct WatchlistView: View {
         guard page != currentPage else { return }
         let board = appState.intradayT
         board.resetSelection()
-        board.isVisible = page != .quotes
+        appState.panorama.visible = page == .panorama
+        board.isVisible = page == .open || page == .history
         board.showsCompleted = page == .history
         if page == .quotes { maybeStartTour() }
         else if isTourHost { appState.onboarding.pauseTour() }
@@ -520,7 +527,7 @@ struct WatchlistView: View {
                     selectPage(page)
                 } label: {
                     HStack(spacing: 5) {
-                        Text(page.title)
+                        Text(page.title).lineLimit(1).minimumScaleFactor(0.78)
                         if page == .open && count > 0 {
                             Text(String(count))
                                 .font(.system(size: 10, weight: .semibold).monospacedDigit())
@@ -590,13 +597,13 @@ struct WatchlistView: View {
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 2) {
-                        groupButton(holdings, id: .holdings, selected: selected) {
-                            appState.prefersMenuHoldings = true
+                        if appState.offersMenuHoldings {
+                            groupButton(holdings, id: .holdings, selected: selected) {
+                                appState.prefersMenuHoldings = true
+                            }
                         }
-                        .disabled(appState.menuHoldings.isEmpty)
                         ForEach(shared.groups) { group in
-                            let title = group.name == holdings ? MainWorkspacePage.copy("自选 · ", "Watchlist · ") + group.name : group.name
-                            groupButton(title, id: .shared(group.id), selected: selected) { selectGroup(group.id) }
+                            groupButton(group.name, id: .shared(group.id), selected: selected) { selectGroup(group.id) }
                         }
                     }
                 }
@@ -873,7 +880,7 @@ struct WatchlistView: View {
               appState.onboarding.activeTourStep == nil,
               tourAnchorAvailable,
               !searchSession.isActive,
-              !appState.intradayT.isVisible,
+              currentPage == .quotes,
               !isReordering,
               route == .list else { return }
         Task { @MainActor in
@@ -883,7 +890,7 @@ struct WatchlistView: View {
                   appState.onboarding.activeTourStep == nil,
                   tourAnchorAvailable,
                   !searchSession.isActive,
-                  !appState.intradayT.isVisible,
+                  currentPage == .quotes,
                   !isReordering,
                   route == .list else { return }
             appState.onboarding.beginTourIfNeeded()

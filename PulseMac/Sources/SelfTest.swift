@@ -48,6 +48,30 @@ enum SelfTest {
     @MainActor
     static func runIfRequested() {
         #if DEBUG
+        if CommandLine.arguments.contains("--panorama-store-selftest") {
+            Task { @MainActor in
+                do {
+                    if CommandLine.arguments.contains("--capture") {
+                        guard let key = ProviderCredentialStore.load(providerID: FuyaoProvider.providerID)?["apiKey"] else {
+                            print("PANORAMA no credential"); exit(1)
+                        }
+                        let frame = try await PanoramaData().capture(FuyaoProvider(apiKey: key))
+                        print("PANORAMA capture", frame.boards.count, frame.total, frame.rising + frame.flat + frame.falling)
+                    }
+                    let (days, frames) = try await PanoramaArchive().read(day: nil)
+                    print("PANORAMA days", days.count, "frames", frames.count, "latest", frames.last.map { PanoramaTime.clock($0.date) } ?? "-")
+                    if CommandLine.arguments.contains("--enable-collector") && !frames.isEmpty {
+                        UserDefaults.standard.set(true, forKey: PanoramaData.enabledKey)
+                    }
+                    print("PANORAMA enabled", UserDefaults.standard.bool(forKey: PanoramaData.enabledKey))
+                    exit(0)
+                } catch {
+                    print("PANORAMA failed", type(of: error), (error as NSError).code, FuyaoResearchController.message(error))
+                    exit(1)
+                }
+            }
+            return
+        }
         if CommandLine.arguments.contains("--t-folder-selftest") {
             guard CommandLine.arguments.contains("--main-window-demo") else { exit(1) }
             Task { @MainActor in
@@ -64,14 +88,19 @@ enum SelfTest {
         }
         if CommandLine.arguments.contains("--intraday-t-selftest") {
             guard CommandLine.arguments.contains("--main-window-demo") else { exit(1) }
-            do {
-                try IntradayTBoardSelfTest.run()
-                print("PULSE_INTRADAY_T_SELFTEST passed")
-                exit(0)
-            } catch {
-                print("PULSE_INTRADAY_T_SELFTEST failed: \(error)")
-                exit(1)
+            Task { @MainActor in
+                do {
+                    let frames = CommandLine.arguments.contains("--panorama-preview")
+                        ? try await PanoramaArchive().read(day: nil).1 : []
+                    try IntradayTBoardSelfTest.run(panorama: frames)
+                    print("PULSE_INTRADAY_T_SELFTEST passed")
+                    exit(0)
+                } catch {
+                    print("PULSE_INTRADAY_T_SELFTEST failed: \(error)")
+                    exit(1)
+                }
             }
+            return
         }
         if CommandLine.arguments.contains("--holding-quotes-selftest") {
             guard CommandLine.arguments.contains("--main-window-demo") else {
