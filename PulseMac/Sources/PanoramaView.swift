@@ -115,7 +115,7 @@ struct PanoramaView: View {
             up > 0.55 ? "涨多跌少" : down > 0.55 ? "跌多涨少" : "涨跌相近"
         let tint = max(up, down) <= 0.55 ? Color.secondary : up > down ? red : green
         let previous = PanoramaComparison.baseline(for: frame, in: frames)
-        return VStack(spacing: 6) {
+        return VStack(spacing: 3) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(direction).font(.system(size: 19, weight: .bold)).foregroundStyle(tint)
                 Text(String(format: "%.1f%% 个股上涨", up * 100)).fontWeight(.semibold)
@@ -133,7 +133,7 @@ struct PanoramaView: View {
                     Color.secondary.opacity(0.3)
                     green.frame(width: proxy.size.width * down)
                 }
-            }.frame(height: 8).clipShape(Capsule())
+            }.frame(height: 7).clipShape(Capsule())
             HStack {
                 Text("涨 \(frame.rising)").foregroundStyle(red)
                 Spacer()
@@ -154,9 +154,29 @@ struct PanoramaView: View {
                         }.buttonStyle(.plain).help(item.name + " · 查看指数走势")
                     }
                 }
-            }.padding(.vertical, 6).background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 6))
+            }.padding(.vertical, 3).background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 6))
+            tradingSummary(frame)
         }.monospacedDigit()
         .help("相对昨收，有效 \(total) / \(frame.total) 只。涨或跌占七成起为普涨或普跌，超过 55% 为涨多或跌多。板块覆盖 \(frame.boards.count) / \(frame.expectedBoards)。")
+    }
+
+    private func tradingSummary(_ frame: PanoramaFrame) -> some View {
+        let trading = frame.trading
+        let partial = trading.map { $0.covered < frame.total } ?? false
+        let volume = trading.map { String(format: "%.2f 亿股", $0.shares / 1e8) } ?? "—"
+        let amount = trading.map {
+            $0.yuan >= 1e12 ? String(format: "%.3f 万亿元", $0.yuan / 1e12)
+                            : String(format: "%.1f 亿元", $0.yuan / 1e8)
+        } ?? "—"
+        return HStack(spacing: 5) {
+            Text(partial ? "A 股*" : "A 股").fontWeight(.semibold)
+            Text("成交量").foregroundStyle(.secondary)
+            Text(volume).fontWeight(.semibold)
+            Spacer(minLength: 0)
+            Text("成交额").foregroundStyle(.secondary)
+            Text(amount).fontWeight(.semibold)
+        }.lineLimit(1).minimumScaleFactor(0.85).padding(.horizontal, 3)
+        .help(trading.map { "截至 \(PanoramaTime.clock(frame.date)) 的当日累计，量额齐全 \($0.covered) / \(frame.total) 只。\(partial ? "未计入缺失数据的股票。" : "")" } ?? "该快照没有成交量和成交额数据")
     }
 
     @AppStorage("pulse.panorama.favorites") private var favoriteIDs = ""

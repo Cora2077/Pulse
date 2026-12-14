@@ -12,6 +12,22 @@ public struct PanoramaBoard: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
+/// Cumulative A-share trading for this snapshot. Count a symbol only once and
+/// only when both fields are present so the two totals cover the same universe.
+public struct PanoramaTrading: Codable, Sendable {
+    public private(set) var shares: Double = 0
+    public private(set) var yuan: Double = 0
+    public private(set) var covered: Int = 0
+
+    mutating func add(volume: Double?, turnover: Double?) {
+        guard let volume, let turnover, volume.isFinite, turnover.isFinite,
+              volume >= 0, turnover >= 0 else { return }
+        shares += volume
+        yuan += turnover
+        covered += 1
+    }
+}
+
 public struct PanoramaFrame: Codable, Sendable {
     public let date: Date
     public let boards: [PanoramaBoard]
@@ -20,10 +36,11 @@ public struct PanoramaFrame: Codable, Sendable {
     public let falling: Int
     public let total: Int
     public let expectedBoards: Int
+    public let trading: PanoramaTrading?
 
-    public init(date: Date, boards: [PanoramaBoard], rising: Int, flat: Int, falling: Int, total: Int, expectedBoards: Int) {
+    public init(date: Date, boards: [PanoramaBoard], rising: Int, flat: Int, falling: Int, total: Int, expectedBoards: Int, trading: PanoramaTrading? = nil) {
         self.date = date; self.boards = boards; self.rising = rising; self.flat = flat
-        self.falling = falling; self.total = total; self.expectedBoards = expectedBoards
+        self.falling = falling; self.total = total; self.expectedBoards = expectedBoards; self.trading = trading
     }
 }
 
@@ -76,6 +93,7 @@ extension FuyaoProvider {
             }
         }
         guard !boards.isEmpty else { throw ProviderError.badResponse("no sector prices") }
+        var trading = PanoramaTrading()
         var seen = Set<String>()
         var up = 0, flat = 0, down = 0, offset = 0
         var expected: Int?
@@ -94,6 +112,7 @@ extension FuyaoProvider {
             }
             for item in page.item {
                 guard seen.insert(item.thscode).inserted else { throw ProviderError.badResponse("overlapping market pages") }
+                trading.add(volume: item.volume, turnover: item.turnover)
                 guard let last = item.lastPrice, last > 0, let prev = item.prevPrice, prev > 0 else { continue }
                 if last > prev { up += 1 } else if last < prev { down += 1 } else { flat += 1 }
             }
@@ -104,6 +123,7 @@ extension FuyaoProvider {
               newest.timeIntervalSince(oldest) < 60, newest.timeIntervalSinceNow < 30,
               up + down + flat > 0 else { throw ProviderError.badResponse("incomplete or inconsistent market snapshot") }
         return PanoramaFrame(date: oldest, boards: boards.values.sorted { $0.id < $1.id },
-                             rising: up, flat: flat, falling: down, total: seen.count, expectedBoards: codes.count)
+                             rising: up, flat: flat, falling: down, total: seen.count, expectedBoards: codes.count,
+                             trading: trading.covered > 0 ? trading : nil)
     }
 }

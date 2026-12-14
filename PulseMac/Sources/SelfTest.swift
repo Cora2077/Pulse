@@ -56,10 +56,14 @@ enum SelfTest {
                             print("PANORAMA no credential"); exit(1)
                         }
                         let frame = try await PanoramaData().capture(FuyaoProvider(apiKey: key))
+                        if let t = frame.trading { print("PANORAMA observed", t.covered, t.shares, t.yuan) }
                         print("PANORAMA capture", frame.boards.count, frame.total, frame.rising + frame.flat + frame.falling)
                     }
                     let (days, frames) = try await PanoramaArchive().read(day: nil)
                     print("PANORAMA days", days.count, "frames", frames.count, "latest", frames.last.map { PanoramaTime.clock($0.date) } ?? "-")
+                    if let trading = frames.last?.trading {
+                        print("PANORAMA trading", trading.covered, frames.last?.total ?? 0, trading.shares, trading.yuan)
+                    }
                     if CommandLine.arguments.contains("--enable-collector") && !frames.isEmpty {
                         UserDefaults.standard.set(true, forKey: PanoramaData.enabledKey)
                     }
