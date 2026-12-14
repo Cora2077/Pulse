@@ -42,6 +42,7 @@ struct IntradayTSnapshot {
     var estimatedNet: Decimal?
     var estimatedGross: Decimal?
     var estimatedFees: Decimal?
+    var actualEntryFee: Decimal?
     var spreadPercent: Decimal?
     var usesReferenceFees = false
     var breakEven: Decimal?
@@ -645,6 +646,7 @@ final class IntradayTBoardStore {
         // An incomplete sum cannot be labelled as the net for the entire row.
         if result.feesPending { result.realizedNet = nil }
         if result.openQuantity == 0, result.pairedQuantity > 0 {
+            result.actualEntryFee = first.flatMap { actualFee($0, record: record, quantity: result.pairedQuantity) }
             result.exitPrice = record.security.roundedPrice(secondNotional / Decimal(result.pairedQuantity))
             result.exitDate = latestSecondDate
             return result
@@ -665,6 +667,7 @@ final class IntradayTBoardStore {
         let firstFee = first.flatMap {
             actualFee($0, record: record, quantity: result.openQuantity, offset: result.pairedQuantity)
         }
+        result.actualEntryFee = firstFee
         let entry = result.firstPrice
         let count = result.openQuantity
         func evaluation(_ exit: Decimal) -> IntradayTCalculation.Result? {

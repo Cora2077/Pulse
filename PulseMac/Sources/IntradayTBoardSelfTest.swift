@@ -33,8 +33,21 @@ enum IntradayTBoardSelfTest {
         var result = board.snapshot(for: record, quote: quote, now: now)
         try expect(result.quoteStatus == .live && result.estimatedGross == 40 && result.estimatedNet == 30, "live pre-fee and post-fee result")
         try expect(result.breakEven == Decimal(string: "10.17") && result.targetExitPrice == Decimal(string: "10.05"), "target reverse solver")
+        let curve = TProfitSeries(record: record, snapshot: result, fees: estimatedFees)
+        try expect(curve.includingLatest([]).last?.net == result.estimatedNet, "reverse curve agrees with row")
+        func bar(_ offset: Double, _ price: Double) -> Candle {
+            Candle(time: now.addingTimeInterval(offset), open: price, high: price, low: price, close: price)
+        }
+        let samples = curve.history(minutes: [bar(-60, 10), bar(60, 10.3), bar(60, 10.1), bar(5400, 11),
+                                               bar(86400 * 3, 20)],
+                                    days: [bar(0, 10), bar(86400, 10.3), bar(172800, 11)],
+                                    now: now.addingTimeInterval(172800))
+        try expect(samples.map(\.net) == [30, -50] && samples.last?.daily == true,
+                   "exclude pre-entry, lunch, future and duplicate samples, use missing day's close")
         quote.timestamp = now.addingTimeInterval(-121)
         result = board.snapshot(for: record, quote: quote, now: now)
+        try expect(TProfitSeries(record: record, snapshot: result, fees: estimatedFees).includingLatest([]).isEmpty,
+                   "stale quote cannot extend history")
         try expect(result.quoteStatus == .stale && result.estimatedNet == nil && result.netAtTarget == 50, "stale quote retains manual scenario")
         quote.timestamp = now.addingTimeInterval(5)
         try expect(board.snapshot(for: record, quote: quote, now: now).quoteStatus == .live, "minor clock skew stays live")
@@ -293,7 +306,20 @@ enum IntradayTBoardSelfTest {
         let group = try require(store.selectedGroupID, "empty account group")
         store.add(SymbolInfo(symbol: stock, name: "示例股票 A", type: .equity), to: group)
         store.addTransaction(stock, .init(kind: .buy, price: 9, quantity: 200, date: time, fee: 5))
-        try board.add(account: .financing, symbol: stock, direction: .forward, firstPrice: 9.95, quantity: 200, date: time)
+        let start = try require(ISO8601DateFormatter().date(from: "2026-11-30T01:30:00Z"), "curve start")
+        let minuteBars: [Candle] = (0..<120).map { n in
+            let x = Double(n)
+            let price = 9.92 + x * 0.0016 + sin(x / 5) * 0.018 + sin(x * 1.3) * 0.009
+            return Candle(time: start.addingTimeInterval(x * 60), open: price, high: price, low: price, close: price)
+        }
+        state.market.cache(candles: minuteBars, for: CandleCacheKey(symbol: stock, period: .minute1, adjustment: .none))
+        let days: [Candle] = [1, 2, 3, 4, 7, 8, 9, 10, 11].map { offset in
+            let price = 10.08 + sin(Double(offset)) * 0.04
+            return Candle(time: start.addingTimeInterval(Double(offset * 86400)),
+                          open: price, high: price, low: price, close: price)
+        }
+        state.market.cache(candles: days, for: CandleCacheKey(symbol: stock, period: .day, adjustment: .none))
+        try board.add(account: .financing, symbol: stock, direction: .forward, firstPrice: 9.95, quantity: 200, date: start)
         let recordID = try require(board.scrollTargetID, "new T for the active account")
         state.settings.setMenuBarPanelHeight(620)
         state.settings.watchRowMetricMode = .changePercent
@@ -327,6 +353,24 @@ enum IntradayTBoardSelfTest {
         try expect(state.showsMenuHoldings && holdings.count == 9 && holdings.first?.symbol == stock,
                    "default quotes show only the active account's holdings")
         let count = board.records(for: store.activeBrokerageAccountID).count
+        try render(state: state, scheme: .light, name: "t-fees.png", route: .settings) { view in
+            try capture(view, name: "t-fees-closed.png")
+            try click(in: view, x: 34, y: 237)
+            RunLoop.current.run(until: .now.addingTimeInterval(0.5))
+            try capture(view, name: "t-fees-stock.png")
+            try click(in: view, x: 94, y: 284)
+            RunLoop.current.run(until: .now.addingTimeInterval(0.25))
+            try capture(view, name: "t-fees-etf.png")
+            let originalFee = board.fees(for: original, kind: .etf)
+            try click(in: view, x: 289, y: 385)
+            try expect(board.fees(for: .financing, kind: .etf) == .reference(for: .etf)
+                       && board.fees(for: .financing, kind: .stock) == nil
+                       && board.fees(for: original, kind: .etf) == originalFee, "save only the selected ETF fee")
+            try capture(view, name: "t-fees-saved.png")
+            try click(in: view, x: 62, y: 385)
+            try expect(board.fees(for: .financing, kind: .etf) == nil
+                       && store.activeBrokerageAccountID == .financing, "restore the ETF reference without changing accounts")
+        }
         try render(state: state, scheme: .dark, name: "menu-quotes-dark.png")
         try render(state: state, scheme: .light, name: "menu-new.png") { view in
             try capture(view, name: "menu-quotes.png")
@@ -341,6 +385,7 @@ enum IntradayTBoardSelfTest {
             try expect(board.isVisible && !board.showsCompleted && board.expandedID == recordID && !board.isAdding,
                        "T opens the matching record")
             try capture(view, name: "menu-open.png")
+            try render(state: state, scheme: .dark, name: "menu-open-dark.png")
             try click(in: view, x: 270, y: 58)
             try expect(board.showsCompleted && board.expandedID == nil, "history clears the expanded row")
             try click(in: view, x: 65, y: 58)
@@ -575,7 +620,16 @@ enum IntradayTBoardSelfTest {
             try board.add(account: .unassigned, symbol: symbol, direction: .forward, firstPrice: 10, quantity: 200, date: day)
             let draft = try require(board.records(for: .unassigned).first, "fee fixture")
             try board.link(buy.id, to: draft, leg: .first)
-            for fill in exits { try board.link(fill.id, to: draft, leg: .second) }
+            for fill in exits {
+                try board.link(fill.id, to: draft, leg: .second)
+                let item = try require(board.records(for: .unassigned).first, "chart fee fixture")
+                let partial = board.snapshot(for: item, quote: nil, now: day)
+                if partial.openQuantity == 100 {
+                    let series = TProfitSeries(record: item, snapshot: partial, fees: .reference(for: .stock))
+                    try expect(partial.actualEntryFee == 2 && series.net(at: 11) == Decimal(string: "92.439"),
+                               "remaining units use allocated actual entry fee and estimated sale fee")
+                }
+            }
             let record = try require(board.records(for: .unassigned).first, "paired fixture")
             let snapshot = board.snapshot(for: record, quote: nil, now: day)
             let totals = IntradayTBoardView.Amounts([.init(record: record, snapshot: snapshot)])
@@ -724,10 +778,10 @@ enum IntradayTBoardSelfTest {
         return value
     }
 
-    private static func render(state: AppState, scheme: ColorScheme, name: String,
+    private static func render(state: AppState, scheme: ColorScheme, name: String, route: PopoverRoute = .list,
                                afterLayout: ((NSView) throws -> Void)? = nil) throws {
         let defaults = try require(UserDefaults(suiteName: MainWindowDemo.userDefaultsSuite), "demo defaults")
-        let root = PopoverRootView()
+        let root = PopoverRootView(initialRoute: route)
             .defaultAppStorage(defaults)
             .environment(state)
             .environment(\.pulseHost, .menuBar)

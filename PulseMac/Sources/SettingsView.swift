@@ -83,6 +83,15 @@ struct SettingsView: View {
                     Text(PulseLocalization.localizedString("settings.section.general"))
                 }
 
+                Section {
+                    IntradayTFeeSettingsSection()
+                } header: {
+                    Text(tCopy("做 T", "Intraday T"))
+                } footer: {
+                    Text(tCopy("按账户和品种设置，用于估算净盈亏，不影响已录入的成交费用。",
+                                 "Set fees by account and security. Recorded fill fees stay unchanged."))
+                }
+
                 Section("计划提醒") {
                     PlanAlertSettingsView()
                 }
@@ -304,5 +313,150 @@ struct SettingsView: View {
                 diagnosticsFeedback = nil
             }
         }
+    }
+}
+
+// MARK: - Intraday-T fees
+
+private struct IntradayTFeeSettingsSection: View {
+    @Environment(AppState.self) private var appState
+    @State private var otherAccount: BrokerageAccountID?
+    @State private var security: IntradayTSecurity = .stock
+    @State private var commission = ""
+    @State private var minimum = ""
+    @State private var tax = ""
+    @State private var transfer = ""
+    @State private var error: String?
+    @State private var saved = false
+    @State private var loadedFees: IntradayTFees?
+
+    /// The actual active brokerage account, unless the user chose another one
+    /// in the picker for a one-off edit.
+    private var account: BrokerageAccountID {
+        otherAccount ?? appState.watchlist.activeBrokerageAccountID
+    }
+
+    private var storedFees: IntradayTFees? {
+        appState.intradayT.fees(for: account, kind: security)
+    }
+
+    var body: some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 5) {
+                if appState.watchlist.brokerageAccountsEnabled {
+                    Picker(tCopy("账户", "Account"), selection: Binding(
+                        get: { account }, set: { otherAccount = $0 }
+                    )) {
+                        ForEach(BrokerageAccountID.allCases) { id in
+                            Text(AccountIdentity.title(id)).tag(id)
+                        }
+                    }
+                } else {
+                    Text(AccountIdentity.title(account)).font(.caption)
+                }
+                Picker(tCopy("品种", "Security"), selection: $security) {
+                    Text(tCopy("股票", "Stocks")).tag(IntradayTSecurity.stock)
+                    Text(tCopy("ETF", "ETFs")).tag(IntradayTSecurity.etf)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+
+                Grid(alignment: .leading, horizontalSpacing: 6, verticalSpacing: 3) {
+                    GridRow {
+                        feeField(tCopy("佣金 %", "Commission %"), text: $commission)
+                        feeField(tCopy("最低佣金 ¥", "Minimum ¥"), text: $minimum)
+                    }
+                    GridRow {
+                        feeField(tCopy("卖出税 %", "Sell tax %"), text: $tax)
+                        feeField(tCopy("过户费 %", "Transfer %"), text: $transfer)
+                    }
+                }
+
+                HStack(spacing: 4) {
+                    Button(tCopy("恢复参考", "Use reference")) { save(nil) }
+                    Spacer(minLength: 2)
+                    Button(tCopy("保存", "Save")) { saveFromFields() }
+                        .buttonStyle(.borderedProminent)
+                }
+
+                Text(storedFees == nil
+                     ? tCopy("当前使用参考费率", "Using reference fees")
+                     : tCopy("当前使用已保存费率", "Using saved fees"))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                if saved {
+                    Label(tCopy("已保存", "Saved"), systemImage: "checkmark.circle")
+                        .font(.caption2)
+                        .foregroundStyle(.green)
+                }
+                if let error {
+                    Text(error)
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 4)
+        } label: {
+            Text(tCopy("交易费率", "Trading fees"))
+        }
+        .onAppear { load() }
+        .onChange(of: account) { _, _ in load() }
+        .onChange(of: security) { _, _ in load() }
+        .onChange(of: storedFees) { _, _ in if loadedFees != storedFees { load() } }
+        .onChange(of: appState.watchlist.activeBrokerageAccountID) { _, _ in otherAccount = nil }
+    }
+
+    private func feeField(_ label: String, text: Binding<String>) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            TextField(label, text: Binding(get: { text.wrappedValue }, set: {
+                text.wrappedValue = $0
+                saved = false
+                error = nil
+            }))
+                .labelsHidden()
+                .textFieldStyle(.roundedBorder)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func saveFromFields() {
+        guard let commission = tDecimal(commission), let minimum = tDecimal(minimum),
+              let tax = tDecimal(tax), let transfer = tDecimal(transfer) else {
+            saved = false
+            error = tCopy("请填写各项费率，不收取的项目填 0。", "Enter each fee. Set unused fees to 0.")
+            return
+        }
+        save(IntradayTFees(commissionRate: commission / 100,
+                           minimumCommission: minimum,
+                           sellTaxRate: tax / 100,
+                           transferRate: transfer / 100))
+    }
+
+    private func save(_ fees: IntradayTFees?) {
+        do {
+            try appState.intradayT.setFees(fees, account: account, kind: security)
+            load()
+            saved = true
+        } catch {
+            saved = false
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func load() {
+        loadedFees = storedFees
+        let fees = storedFees ?? .reference(for: security)
+        func string(_ value: Decimal) -> String { NSDecimalNumber(decimal: value).stringValue }
+        commission = string(fees.commissionRate * 100)
+        minimum = string(fees.minimumCommission)
+        tax = string(fees.sellTaxRate * 100)
+        transfer = string(fees.transferRate * 100)
+        error = nil
+        saved = false
     }
 }

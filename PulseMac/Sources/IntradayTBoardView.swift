@@ -2,7 +2,7 @@ import SwiftUI
 import PulseCore
 import PulseUI
 
-private func tCopy(_ chinese: String, _ english: String) -> String {
+func tCopy(_ chinese: String, _ english: String) -> String {
     MainWorkspacePage.copy(chinese, english)
 }
 
@@ -23,7 +23,7 @@ private func tShortDate(_ date: Date) -> String {
                                            timeZone: calendar.timeZone).month(.twoDigits).day(.twoDigits))
 }
 
-private func tDecimal(_ raw: String) -> Decimal? {
+func tDecimal(_ raw: String) -> Decimal? {
     let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard value.wholeMatch(of: #/[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)/#) != nil else { return nil }
     return Decimal(string: value, locale: Locale(identifier: "en_US_POSIX"))
@@ -220,6 +220,10 @@ struct IntradayTBoardView: View {
                             .padding(.leading, 6).padding(.bottom, 10)
                     }
                     if board.expandedID == row.id {
+                        if !row.snapshot.needsReview && board.editingID != row.id {
+                            IntradayTProfitChart(record: row.record, snapshot: row.snapshot)
+                                .padding(.horizontal, 5).padding(.bottom, 8)
+                        }
                         IntradayTRowEditor(record: row.record, snapshot: row.snapshot, route: $route)
                             .padding(.horizontal, 5).padding(.bottom, 9)
                     }
@@ -892,8 +896,9 @@ private struct IntradayTAddForm: View {
                         .accessibilityLabel(tCopy("股数 / 份数", "Units"))
                 }
                 HStack {
-                    DatePicker(tCopy("首笔日期", "First date"), selection: $board.draftDate, in: ...Date.now, displayedComponents: .date)
-                        .labelsHidden().accessibilityLabel(tCopy("首笔日期", "First date"))
+                    DatePicker(tCopy("首笔时间", "First time"), selection: $board.draftDate, in: ...Date.now, displayedComponents: [.date, .hourAndMinute])
+                        .environment(\.timeZone, Market.sh.timeZone)
+                        .labelsHidden().accessibilityLabel(tCopy("首笔时间", "First time"))
                     Spacer()
                     Button(tCopy("添加测算", "Add estimate")) { add(board) }.buttonStyle(.borderedProminent)
                 }
@@ -1112,8 +1117,9 @@ private struct IntradayTEditForm: View {
                     field(tCopy("首笔价格", "First price"), text: $firstPrice)
                     field(tCopy("股数 / 份数", "Units"), text: $quantity)
                 }
-                DatePicker(tCopy("首笔日期", "First date"), selection: $draft.date,
-                           in: ...max(.now, original.date), displayedComponents: .date)
+                DatePicker(tCopy("首笔时间", "First time"), selection: $draft.date,
+                           in: ...max(.now, original.date), displayedComponents: [.date, .hourAndMinute])
+                        .environment(\.timeZone, Market.sh.timeZone)
             }
             if original.lockedPrice != nil {
                 field(draft.direction == .reverse ? tCopy("回补价", "Buy-back price") : tCopy("卖出价", "Sell price"),
@@ -1210,7 +1216,8 @@ private struct IntradayTRowEditor: View {
                 Spacer()
                 Text(tPrice(snapshot.firstPrice, digits: digits) + " × " + record.quantity.formatted()).monospacedDigit()
             }
-            Text(snapshot.firstDate.formatted(date: .abbreviated, time: .omitted))
+            Text(snapshot.firstDate, format: .dateTime.year().month().day().hour().minute())
+                .environment(\.timeZone, Market.sh.timeZone)
                 .font(.caption2).foregroundStyle(.secondary)
             if let spread = snapshot.displayedSpreadPercent(for: record) {
                 HStack {
@@ -1262,14 +1269,6 @@ private struct IntradayTRowEditor: View {
                         route = .transactions(record.symbol, .intradayT(record.id, nil))
                     }.padding(.top, 3)
                 }
-            }
-            DisclosureGroup(board.fees(for: record.account, kind: record.security) == nil
-                            ? tCopy("参考费率", "Reference fees") : tCopy("账户费率", "Account fees")) {
-                if let estimate = snapshot.estimatedFees {
-                    Text(tCopy("本次余量估算费用", "Estimated fees on open units") + " " + tMoney(estimate))
-                        .foregroundStyle(.secondary)
-                }
-                IntradayTFeeEditor(record: record)
             }
             if let error { Text(error).foregroundStyle(.red) }
         }
@@ -1394,68 +1393,5 @@ private struct IntradayTFillLinks: View {
     private func perform(_ action: () throws -> Void) {
         do { try action(); error = nil }
         catch { self.error = error.localizedDescription }
-    }
-}
-
-private struct IntradayTFeeEditor: View {
-    @Environment(AppState.self) private var appState
-    let record: IntradayTRecord
-    @State private var commission = ""
-    @State private var minimum = ""
-    @State private var tax = ""
-    @State private var transfer = ""
-    @State private var error: String?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(record.security == .stock ? tCopy("当前账户 · 股票", "Account · Stocks") : tCopy("当前账户 · ETF", "Account · ETFs"))
-                .foregroundStyle(.secondary)
-            HStack {
-                feeField(tCopy("佣金 %", "Commission %"), text: $commission)
-                feeField(tCopy("最低佣金 ¥", "Minimum ¥"), text: $minimum)
-            }
-            HStack {
-                feeField(tCopy("卖出税 %", "Sell tax %"), text: $tax)
-                feeField(tCopy("过户费 %", "Transfer %"), text: $transfer)
-            }
-            HStack {
-                Button(tCopy("恢复参考费率", "Use reference fees")) { save(nil) }
-                Spacer()
-                Button(tCopy("保存费率", "Save")) {
-                    guard let commission = tDecimal(commission), let minimum = tDecimal(minimum),
-                          let tax = tDecimal(tax), let transfer = tDecimal(transfer) else {
-                        error = tCopy("请填写各项费率，不收取的项目填 0。", "Enter each fee. Set unused fees to 0.")
-                        return
-                    }
-                    save(IntradayTFees(commissionRate: commission / 100, minimumCommission: minimum,
-                                       sellTaxRate: tax / 100, transferRate: transfer / 100))
-                }.buttonStyle(.borderedProminent)
-            }
-            if let error { Text(error).foregroundStyle(.red) }
-        }.padding(.top, 5).onAppear { load() }
-    }
-
-    private func feeField(_ label: String, text: Binding<String>) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label).foregroundStyle(.secondary)
-            TextField(label, text: text)
-        }
-    }
-
-    private func load() {
-        let fees = appState.intradayT.fees(for: record.account, kind: record.security) ?? .reference(for: record.security)
-        func string(_ value: Decimal) -> String { NSDecimalNumber(decimal: value).stringValue }
-        commission = string(fees.commissionRate * 100)
-        minimum = string(fees.minimumCommission)
-        tax = string(fees.sellTaxRate * 100)
-        transfer = string(fees.transferRate * 100)
-    }
-
-    private func save(_ fees: IntradayTFees?) {
-        do {
-            try appState.intradayT.setFees(fees, account: record.account, kind: record.security)
-            load()
-            error = nil
-        } catch { self.error = error.localizedDescription }
     }
 }
