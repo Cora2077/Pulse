@@ -12,19 +12,20 @@ public struct PanoramaBoard: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
-/// Cumulative A-share trading for this snapshot. Count a symbol only once and
-/// only when both fields are present so the two totals cover the same universe.
+/// Same-day cumulative volume and value from 同花顺全A (沪深京).
 public struct PanoramaTrading: Codable, Sendable {
-    public private(set) var shares: Double = 0
-    public private(set) var yuan: Double = 0
-    public private(set) var covered: Int = 0
+    static let allACode = "883957.TI"
+    public let shares: Double
+    public let yuan: Double
+    /// Only older, locally summed snapshots have a coverage count.
+    public let covered: Int?
 
-    mutating func add(volume: Double?, turnover: Double?) {
-        guard let volume, let turnover, volume.isFinite, turnover.isFinite,
-              volume >= 0, turnover >= 0 else { return }
-        shares += volume
-        yuan += turnover
-        covered += 1
+    init?(snapshot: FuyaoProvider.SnapshotItem) {
+        guard snapshot.thscode == Self.allACode, let shares = snapshot.volume, let yuan = snapshot.turnover,
+              shares.isFinite, yuan.isFinite, shares >= 0, yuan >= 0 else { return nil }
+        self.shares = shares
+        self.yuan = yuan
+        covered = nil
     }
 }
 
@@ -73,7 +74,10 @@ extension FuyaoProvider {
         var catalog = benchmarks.mapValues { ($0, 2) }
         for board in industries { catalog[board.id] = (board.name, board.id.hasPrefix("884") ? 3 : 0) }
         for board in concepts { catalog[board.id] = (board.name, 1) }
-        let codes = catalog.keys.sorted()
+        // Reuse the existing index batches without adding 全A to sector rankings.
+        catalog.removeValue(forKey: PanoramaTrading.allACode)
+        let codes = catalog.keys.sorted() + [PanoramaTrading.allACode]
+        var trading: PanoramaTrading?
         var times = [Date]()
         var boards = [String: PanoramaBoard]()
         for start in stride(from: 0, to: codes.count, by: 100) {
@@ -85,6 +89,10 @@ extension FuyaoProvider {
             guard let time = Self.batchTimestamp(page.timestamp) else { throw ProviderError.badResponse("missing sector time") }
             times.append(time)
             for item in page.item {
+                if item.thscode == PanoramaTrading.allACode {
+                    trading = PanoramaTrading(snapshot: item)
+                    continue
+                }
                 guard let (name, category) = catalog[item.thscode], let last = item.lastPrice, last > 0,
                       let prev = item.prevPrice, prev > 0, let turnover = item.turnover, turnover >= 0 else { continue }
                 let change = (last - prev) / prev * 100
@@ -93,7 +101,6 @@ extension FuyaoProvider {
             }
         }
         guard !boards.isEmpty else { throw ProviderError.badResponse("no sector prices") }
-        var trading = PanoramaTrading()
         var seen = Set<String>()
         var up = 0, flat = 0, down = 0, offset = 0
         var expected: Int?
@@ -112,7 +119,6 @@ extension FuyaoProvider {
             }
             for item in page.item {
                 guard seen.insert(item.thscode).inserted else { throw ProviderError.badResponse("overlapping market pages") }
-                trading.add(volume: item.volume, turnover: item.turnover)
                 guard let last = item.lastPrice, last > 0, let prev = item.prevPrice, prev > 0 else { continue }
                 if last > prev { up += 1 } else if last < prev { down += 1 } else { flat += 1 }
             }
@@ -123,7 +129,7 @@ extension FuyaoProvider {
               newest.timeIntervalSince(oldest) < 60, newest.timeIntervalSinceNow < 30,
               up + down + flat > 0 else { throw ProviderError.badResponse("incomplete or inconsistent market snapshot") }
         return PanoramaFrame(date: oldest, boards: boards.values.sorted { $0.id < $1.id },
-                             rising: up, flat: flat, falling: down, total: seen.count, expectedBoards: codes.count,
-                             trading: trading.covered > 0 ? trading : nil)
+                             rising: up, flat: flat, falling: down, total: seen.count, expectedBoards: catalog.count,
+                             trading: trading)
     }
 }

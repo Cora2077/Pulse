@@ -162,21 +162,26 @@ struct PanoramaView: View {
 
     private func tradingSummary(_ frame: PanoramaFrame) -> some View {
         let trading = frame.trading
-        let partial = trading.map { $0.covered < frame.total } ?? false
+        let source: String
+        if let count = trading?.covered {
+            source = "历史个股汇总，覆盖 " + String(count) + " / " + String(frame.total) + " 只"
+        } else {
+            source = "同花顺全 A（沪深京）· 883957"
+        }
         let volume = trading.map { String(format: "%.2f 亿股", $0.shares / 1e8) } ?? "—"
         let amount = trading.map {
             $0.yuan >= 1e12 ? String(format: "%.3f 万亿元", $0.yuan / 1e12)
                             : String(format: "%.1f 亿元", $0.yuan / 1e8)
         } ?? "—"
         return HStack(spacing: 5) {
-            Text(partial ? "A 股*" : "A 股").fontWeight(.semibold)
+            Text(trading?.covered == nil ? "全 A" : "个股汇总").fontWeight(.semibold)
             Text("成交量").foregroundStyle(.secondary)
             Text(volume).fontWeight(.semibold)
             Spacer(minLength: 0)
             Text("成交额").foregroundStyle(.secondary)
             Text(amount).fontWeight(.semibold)
         }.lineLimit(1).minimumScaleFactor(0.85).padding(.horizontal, 3)
-        .help(trading.map { "截至 \(PanoramaTime.clock(frame.date)) 的当日累计，量额齐全 \($0.covered) / \(frame.total) 只。\(partial ? "未计入缺失数据的股票。" : "")" } ?? "该快照没有成交量和成交额数据")
+        .help(trading == nil ? "该快照没有成交量和成交额数据" : source + " · 当日累计至 " + PanoramaTime.clock(frame.date))
     }
 
     @AppStorage("pulse.panorama.favorites") private var favoriteIDs = ""
