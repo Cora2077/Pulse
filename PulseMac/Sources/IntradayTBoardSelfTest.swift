@@ -365,16 +365,47 @@ enum IntradayTBoardSelfTest {
         let count = board.records(for: store.activeBrokerageAccountID).count
         if CommandLine.arguments.contains("--panorama-preview") {
             try expect(!state.panorama.frames.isEmpty, "read shared market snapshots")
+            let demo = try require(UserDefaults(suiteName: MainWindowDemo.userDefaultsSuite), "panorama demo defaults")
+            let key = "pulse.panorama.favorites"
+            let previous = demo.string(forKey: key)
+            defer { demo.set(previous, forKey: key) }
+            demo.removeObject(forKey: key)
             state.panorama.visible = true
             try render(state: state, scheme: .light, name: "panorama-replay.png") { view in
                 try capture(view, name: "panorama.png")
-                try click(in: view, x: 218, y: 256)
+                let firstY: CGFloat = PanoramaComparison.baseline(for: state.panorama.frames.last!, in: state.panorama.frames) == nil ? 257 : 277
+                try click(in: view, x: 22, y: firstY)
+                try expect(demo.string(forKey: key)?.isEmpty == false, "favorite saved")
+                try capture(view, name: "panorama-favorites.png")
+                try click(in: view, x: 22, y: 258)
+                try expect(demo.string(forKey: key) == "", "favorite removed")
+                func scrollView(_ root: NSView) -> NSScrollView? {
+                    if let scroll = root as? NSScrollView, scroll.documentView?.frame.height ?? 0 > 550 { return scroll }
+                    for child in root.subviews {
+                        if let scroll = scrollView(child) { return scroll }
+                    }
+                    return nil
+                }
+                if let scroll = scrollView(view) {
+                    scroll.contentView.scroll(to: NSPoint(x: 0, y: 260))
+                    settle(view)
+                    try capture(view, name: "panorama-scrolled.png")
+                    scroll.contentView.scroll(to: .zero)
+                    settle(view)
+                }
+                try click(in: view, x: 65, y: firstY)
                 try capture(view, name: "panorama-leader.png")
                 try click(in: view, x: 92, y: 211)
                 try capture(view, name: "panorama-heat.png")
                 try click(in: view, x: 143, y: 211)
                 try capture(view, name: "panorama-rotation.png")
                 try click(in: view, x: 34, y: 211)
+                try click(in: view, x: 315, y: 211)
+                try capture(view, name: "panorama-all.png")
+                try click(in: view, x: 22, y: 268)
+                try expect(demo.string(forKey: key)?.isEmpty == false, "favorite added from search list")
+                try capture(view, name: "panorama-all-star.png")
+                try click(in: view, x: 315, y: 211)
                 try click(in: view, x: 95, y: 557)
             }
             try render(state: state, scheme: .dark, name: "panorama-dark.png")

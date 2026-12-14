@@ -48,9 +48,7 @@ struct PanoramaView: View {
                 if let status = data.status {
                     Text(status).font(.caption2).foregroundStyle(.orange)
                 }
-                ScrollView {
-                    content(frame)
-                }.scrollIndicators(.hidden)
+                content(frame)
                 playback(frame)
             } else {
                 Spacer()
@@ -161,24 +159,58 @@ struct PanoramaView: View {
         .help("相对昨收，有效 \(total) / \(frame.total) 只。涨或跌占七成起为普涨或普跌，超过 55% 为涨多或跌多。板块覆盖 \(frame.boards.count) / \(frame.expectedBoards)。")
     }
 
-    private func leaders(_ boards: [PanoramaBoard], selected: String, frame: PanoramaFrame) -> some View {
+    @AppStorage("pulse.panorama.favorites") private var favoriteIDs = ""
+
+    private var favorites: [String] { favoriteIDs.split(separator: ",").map(String.init) }
+
+    private func star(_ item: PanoramaBoard, pinned: Bool) -> some View {
+        let action = pinned ? "移出常看" : "加入常看"
+        return Button {
+            var ids = favorites.filter { $0 != item.id }
+            if !pinned { ids.insert(item.id, at: 0) }
+            favoriteIDs = ids.joined(separator: ",")
+        } label: {
+            Image(systemName: pinned ? "star.fill" : "star")
+                .font(.system(size: 10))
+                .foregroundStyle(pinned ? Color.orange : Color.secondary.opacity(0.65))
+                .frame(width: 19, height: 23).contentShape(Rectangle())
+        }.buttonStyle(.plain).help(item.name + " · " + action)
+            .accessibilityLabel(item.name + " " + action)
+    }
+
+    private func leaders(_ boards: [PanoramaBoard], frame: PanoramaFrame) -> some View {
         let sorted = boards.sorted { $0.change > $1.change }
-        let gainers = Array(sorted.filter { $0.change > 0 }.prefix(4))
-        let losers = Array(sorted.reversed().filter { $0.change < 0 }.prefix(4))
+        let gainers = sorted.filter { $0.change > 0 }
+        let losers = sorted.reversed().filter { $0.change < 0 }
         let peak = max(abs(gainers.first?.change ?? 0), abs(losers.first?.change ?? 0), 0.01)
-        return VStack(spacing: 7) {
-            HStack(alignment: .top, spacing: 10) {
-                column(gainers, title: "领涨", sign: 1, peak: peak, selected: selected)
-                column(losers, title: "领跌", sign: -1, peak: peak, selected: selected)
+        let pins = favorites
+        let pinned = pins.compactMap { id in boards.first { $0.id == id } }
+        let keys = Set(pins)
+        return VStack(spacing: 6) {
+            if !pinned.isEmpty {
+                HStack {
+                    Text("常看 · \(categories[category])").fontWeight(.bold)
+                    Spacer()
+                    Text("\(pinned.count)").foregroundStyle(.secondary)
+                }
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible())], spacing: 3) {
+                    ForEach(pinned) { row($0, peak: peak, pinned: true) }
+                }
             }
             if let earlier = PanoramaComparison.baseline(for: frame, in: frames) {
                 let moves = PanoramaComparison.changes(boards, since: earlier)
-                HStack(spacing: 5) {
-                    Text("5 分钟 · 百分点").foregroundStyle(.secondary).fixedSize()
-                    if let best = moves.first, best.1 > 0 { mover(best) }
-                    if let worst = moves.last, worst.1 < 0 { mover(worst) }
-                }.frame(maxWidth: .infinity, alignment: .leading)
-                .help("涨跌幅变化最大，单位为百分点，比较 " + PanoramaTime.clock(earlier.date) + " 与 " + PanoramaTime.clock(frame.date))
+                if !moves.isEmpty {
+                    HStack(spacing: 5) {
+                        Text("5 分钟 · 百分点").foregroundStyle(.secondary).fixedSize()
+                        if let best = moves.first, best.1 > 0 { mover(best) }
+                        if let worst = moves.last, worst.1 < 0 { mover(worst) }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                    .help("涨跌幅变化最大，单位为百分点，比较 " + PanoramaTime.clock(earlier.date) + " 与 " + PanoramaTime.clock(frame.date))
+                }
+            }
+            HStack(alignment: .top, spacing: 8) {
+                column(gainers, title: "领涨", sign: 1, peak: peak, pins: keys)
+                column(losers, title: "领跌", sign: -1, peak: peak, pins: keys)
             }
         }
     }
@@ -194,34 +226,38 @@ struct PanoramaView: View {
         }.buttonStyle(.plain).help(move.0.name + String(format: " 涨跌幅变化 %+.2f 个百分点", move.1))
     }
 
-    private func column(_ items: [PanoramaBoard], title: String, sign: Double, peak: Double, selected: String) -> some View {
-        let color = app.palette.color(for: sign)
-        return VStack(spacing: 3) {
+    private func column(_ items: [PanoramaBoard], title: String, sign: Double, peak: Double, pins: Set<String>) -> some View {
+        LazyVStack(spacing: 3) {
             HStack(spacing: 4) {
                 Image(systemName: sign > 0 ? "arrow.up.right" : "arrow.down.right")
-                Text(title)
+                Text(title + " \(items.count)")
                 Spacer()
-            }.foregroundStyle(color).fontWeight(.bold)
+            }.foregroundStyle(app.palette.color(for: sign)).fontWeight(.bold)
             if items.isEmpty { Text("暂无" + (sign > 0 ? "上涨" : "下跌")).foregroundStyle(.secondary).padding(.top) }
-            ForEach(items) { item in
-                Button { select(item.id) } label: {
-                    HStack(spacing: 2) {
-                        Text(item.name).lineLimit(1).minimumScaleFactor(0.84)
-                        Spacer(minLength: 0)
-                        percent(item.change).fixedSize()
-                    }.font(.system(size: 12, weight: .semibold))
-                    .padding(.horizontal, 5).frame(height: 27)
-                    .background {
-                        GeometryReader { box in
-                            color.opacity(0.16).frame(width: box.size.width * abs(item.change) / peak)
-                        }
-                    }.background(color.opacity(0.045))
-                    .clipShape(RoundedRectangle(cornerRadius: 5))
-                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(selected == item.id ? color : Color.clear, lineWidth: 1))
-                    .contentShape(Rectangle())
-                }.buttonStyle(.plain).help(item.name + " · 点击查看走势")
-            }
+            ForEach(items) { item in row(item, peak: peak, pinned: pins.contains(item.id)) }
         }.frame(maxWidth: .infinity)
+    }
+
+    private func row(_ item: PanoramaBoard, peak: Double, pinned: Bool) -> some View {
+        let color = app.palette.color(for: item.change)
+        return HStack(spacing: 0) {
+            star(item, pinned: pinned)
+            Button { select(item.id) } label: {
+                HStack(spacing: 2) {
+                    Text(item.name).lineLimit(1).minimumScaleFactor(0.84)
+                    Spacer(minLength: 0)
+                    percent(item.change).fixedSize()
+                }.font(.system(size: 12, weight: .semibold))
+                    .padding(.trailing, 4).frame(height: 23).contentShape(Rectangle())
+            }.buttonStyle(.plain).help(item.name + " · 点击查看走势")
+        }
+        .background {
+            GeometryReader { box in
+                color.opacity(0.16).frame(width: box.size.width * abs(item.change) / peak)
+            }
+        }.background(color.opacity(0.045))
+        .clipShape(RoundedRectangle(cornerRadius: 5))
+        .overlay(RoundedRectangle(cornerRadius: 5).stroke(focus == item.id ? color : Color.clear, lineWidth: 1))
     }
 
     private func ranked(_ boards: [PanoramaBoard]) -> [PanoramaBoard] {
@@ -239,8 +275,8 @@ struct PanoramaView: View {
 
     private func content(_ frame: PanoramaFrame) -> some View {
         let all = frame.boards.filter { $0.category == category }
-        let top = mode == 0 ? all.sorted { $0.change > $1.change } : ranked(all)
-        let selected = all.first { $0.id == focus } ?? (mode == 0 ? top.max { abs($0.change) < abs($1.change) } : top.first)
+        let top = mode == 0 ? all : ranked(all)
+        let selected = all.first { $0.id == focus } ?? top.first
         let timeline = Array(frames.prefix(index + 1))
         return VStack(spacing: 7) {
             HStack(spacing: 6) {
@@ -254,8 +290,7 @@ struct PanoramaView: View {
                     }
                 Spacer(minLength: 0)
                 if mode == 0 {
-                    Text("\(all.filter { $0.change > 0 }.count)涨 / \(all.filter { $0.change < 0 }.count)跌")
-                        .foregroundStyle(.secondary).monospacedDigit()
+                    Text("☆ 加常看").foregroundStyle(.secondary)
                 } else {
                     Menu {
                         ForEach(rankings.indices, id: \.self) { i in
@@ -266,69 +301,97 @@ struct PanoramaView: View {
                 Button(list ? "收起" : "全部 \(all.count)") { list.toggle(); search = "" }
                     .buttonStyle(.link)
             }.controlSize(.small)
-            if list {
-                TextField("搜索板块", text: $search).textFieldStyle(.roundedBorder)
-                LazyVStack(spacing: 0) {
-                    ForEach(all.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }
-                        .sorted { $0.change > $1.change }) { board in
-                        Button {
-                            select(board.id); list = false
-                        } label: {
+            ScrollView {
+                VStack(spacing: 6) {
+                    if list {
+                        TextField("搜索板块", text: $search).textFieldStyle(.roundedBorder)
+                        LazyVStack(spacing: 0) {
+                            ForEach(all.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }
+                                .sorted { $0.change > $1.change }) { board in
+                                HStack(spacing: 2) {
+                                    star(board, pinned: favorites.contains(board.id))
+                                    Button {
+                                        select(board.id); list = false
+                                    } label: {
+                                        HStack {
+                                            Text(board.name)
+                                            Spacer()
+                                            Text(String(format: "%.1f 亿", board.turnover / 1e8)).foregroundStyle(.secondary)
+                                            percent(board.change)
+                                        }.padding(.vertical, 5).contentShape(Rectangle())
+                                    }.buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    } else if let selected {
+                        if mode == 0 {
+                            if focus == selected.id {
+                                detail(selected, timeline: timeline)
+                                Divider()
+                            }
+                            leaders(all, frame: frame)
+                        } else if rotation {
+                            PanoramaRotation(frames: timeline, boards: top, selected: selected.id, select: select) {
+                                playing = false; cursor = $0
+                            }.frame(height: 166)
+                        } else {
+                            PanoramaMap(boards: top, selected: selected.id, select: select)
+                                .frame(height: 166)
+                        }
+                        if mode != 0 {
                             HStack {
-                                Text(board.name)
+                                Text(rotation ? "各时点相对昨收" : "面积参考成交额")
                                 Spacer()
-                                Text(String(format: "%.1f 亿", board.turnover / 1e8)).foregroundStyle(.secondary)
-                                percent(board.change)
-                            }.padding(.vertical, 5).contentShape(Rectangle())
-                        }.buttonStyle(.plain)
+                                Text(rotation ? "颜色表示涨跌幅" : "显示前 \(top.count) 个板块")
+                            }.font(.caption2).foregroundStyle(.secondary)
+                        }
+                        if mode != 0 { detail(selected, timeline: timeline) }
+                    } else {
+                        Text("本次快照暂无此分类").foregroundStyle(.secondary).padding()
                     }
                 }
-            } else if let selected {
-                if mode == 0 {
-                    leaders(all, selected: selected.id, frame: frame)
-                } else if rotation {
-                    PanoramaRotation(frames: timeline, boards: top, selected: selected.id, select: select) {
-                        playing = false; cursor = $0
-                    }.frame(height: 166)
-                } else {
-                    PanoramaMap(boards: top, selected: selected.id, select: select)
-                        .frame(height: 166)
-                }
-                if mode != 0 {
-                    HStack {
-                        Text(rotation ? "各时点相对昨收" : "面积参考成交额")
-                        Spacer()
-                        Text(rotation ? "颜色表示涨跌幅" : "显示前 \(top.count) 个板块")
-                    }.font(.caption2).foregroundStyle(.secondary)
-                }
-                Divider()
+            }
+            .id(ScrollKey(category: category, mode: mode, listing: list, selected: mode == 0 ? focus : nil))
+        }
+    }
+
+    private struct ScrollKey: Hashable {
+        let category: Int
+        let mode: Int
+        let listing: Bool
+        let selected: String?
+    }
+
+    @ViewBuilder
+    private func detail(_ selected: PanoramaBoard, timeline: [PanoramaFrame]) -> some View {
+        HStack {
+            if mode == 0 {
+                Button { focus = nil; showMembers = false } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                }.buttonStyle(.plain).help("收起走势")
+            }
+            Text(selected.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+            Spacer(minLength: 3)
+            Text(String(format: "%.1f 亿", selected.turnover / 1e8)).foregroundStyle(.secondary)
+            percent(selected.change)
+            if cursor == nil && day == nil && app.fuyaoResearchAvailable && selected.category != 2 {
+                Button(showMembers ? "收起" : "成分股") { showMembers.toggle() }.buttonStyle(.link)
+            }
+        }
+        if showMembers && cursor == nil && day == nil {
+            PanoramaMembers(board: selected).id(selected.id)
+        } else {
+            let samples = timeline.compactMap { point in
+                point.boards.first { $0.id == selected.id }?.change
+            }
+            PanoramaLine(samples: samples).frame(height: mode == 0 ? 53 : 36)
+            if mode == 0, samples.count > 1, let low = samples.min(), let high = samples.max() {
                 HStack {
-                    Text(selected.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                    Spacer(minLength: 3)
-                    Text(String(format: "%.1f 亿", selected.turnover / 1e8)).foregroundStyle(.secondary)
-                    percent(selected.change)
-                    if cursor == nil && day == nil && app.fuyaoResearchAvailable && selected.category != 2 {
-                        Button(showMembers ? "收起" : "成分股") { showMembers.toggle() }.buttonStyle(.link)
-                    }
-                }
-                if showMembers && cursor == nil && day == nil {
-                    PanoramaMembers(board: selected).id(selected.id)
-                } else {
-                    let samples = timeline.compactMap { point in
-                        point.boards.first { $0.id == selected.id }?.change
-                    }
-                    PanoramaLine(samples: samples).frame(height: mode == 0 ? 53 : 36)
-                    if mode == 0, samples.count > 1, let low = samples.min(), let high = samples.max() {
-                        HStack {
-                            Text("已采集区间")
-                            Spacer()
-                            Text(String(format: "低 %+.2f%%", low))
-                            Text(String(format: "高 %+.2f%%", high))
-                        }.font(.caption2).monospacedDigit().foregroundStyle(.secondary)
-                    }
-                }
-            } else {
-                Text("本次快照暂无此分类").foregroundStyle(.secondary).padding()
+                    Text("已采集区间")
+                    Spacer()
+                    Text(String(format: "低 %+.2f%%", low))
+                    Text(String(format: "高 %+.2f%%", high))
+                }.font(.caption2).monospacedDigit().foregroundStyle(.secondary)
             }
         }
     }
