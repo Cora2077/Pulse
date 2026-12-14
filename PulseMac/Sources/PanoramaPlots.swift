@@ -503,3 +503,61 @@ struct PanoramaLine: View {
         return appState.palette.color(for: net)
     }
 }
+
+// One observation per slot, matching replay order. No interpolated samples.
+struct PanoramaBreadthHistory: View {
+    @Environment(AppState.self) private var app
+    let frames: [PanoramaFrame]
+    let index: Int
+    let seek: (Int) -> Void
+
+    var body: some View {
+        let ratios = frames.map { Double($0.rising) / Double(max(1, $0.rising + $0.flat + $0.falling)) }
+        let red = app.palette.color(for: 1)
+        let green = app.palette.color(for: -1)
+        let span = max(0.1, ratios.map { abs($0 - 0.5) }.max() ?? 0)
+        return GeometryReader { box in
+            Canvas { context, size in
+                guard ratios.indices.contains(index) else { return }
+                let step = size.width / CGFloat(ratios.count)
+                let center = size.height / 2
+                func point(_ i: Int) -> CGPoint {
+                    CGPoint(x: (CGFloat(i) + 0.5) * step,
+                            y: center - (ratios[i] - 0.5) / span * (center - 4))
+                }
+                for i in ratios.indices {
+                    let color = ratios[i] >= 0.5 ? red : green
+                    let p = point(i)
+                    let rect = CGRect(x: p.x - step * 0.5, y: min(center, p.y),
+                                      width: step + 0.25, height: abs(p.y - center))
+                    context.fill(Path(rect), with: .color(color.opacity(i <= index ? 0.28 : 0.10)))
+                    var edge = Path()
+                    edge.move(to: CGPoint(x: rect.minX, y: p.y))
+                    edge.addLine(to: CGPoint(x: rect.maxX, y: p.y))
+                    context.stroke(edge, with: .color(color.opacity(i <= index ? 1 : 0.46)), lineWidth: 1.8)
+                }
+                var mid = Path()
+                mid.move(to: CGPoint(x: 0, y: center))
+                mid.addLine(to: CGPoint(x: size.width, y: center))
+                context.stroke(mid, with: .color(.secondary.opacity(0.65)), style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
+                let cursor = point(index)
+                context.fill(Path(CGRect(x: cursor.x - 0.75, y: 0, width: 1.5, height: size.height)), with: .color(.accentColor))
+                context.fill(Path(ellipseIn: CGRect(x: cursor.x - 3, y: cursor.y - 3, width: 6, height: 6)), with: .color(.accentColor))
+            }
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0).onChanged { value in
+                guard !frames.isEmpty else { return }
+                let slot = Int(value.location.x / max(1, box.size.width) * CGFloat(frames.count))
+                seek(min(frames.count - 1, max(0, slot)))
+            })
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("上涨家数占比，回看市场快照")
+        .accessibilityValue(frames.indices.contains(index) ? PanoramaTime.clock(frames[index].date) : "")
+        .accessibilityAdjustableAction { direction in
+            let next = index + (direction == .increment ? 1 : -1)
+            if frames.indices.contains(next) { seek(next) }
+        }
+        .help("虚线为 50% 上涨。按采集顺序排列，点按或拖动回看。")
+    }
+}

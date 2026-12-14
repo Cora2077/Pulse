@@ -8,6 +8,15 @@ enum IntradayTBoardSelfTest {
     static func run(panorama: [PanoramaFrame] = []) throws {
         try verifySync()
         try verifyMixedFees()
+        let market = PanoramaBoard(id: "a", name: "行业", change: 1.25, turnover: 1, category: 0)
+        let old = PanoramaFrame(date: Date(timeIntervalSince1970: 3600), boards: [market],
+                                rising: 2, flat: 1, falling: 1, total: 4, expectedBoards: 1)
+        let laterFrame = PanoramaFrame(date: old.date.addingTimeInterval(302), boards: [],
+                                rising: 1, flat: 1, falling: 2, total: 4, expectedBoards: 1)
+        try expect(PanoramaComparison.baseline(for: laterFrame, in: [old, laterFrame])?.date == old.date, "five minute baseline")
+        try expect(PanoramaComparison.baseline(for: laterFrame, in: [laterFrame]) == nil, "no invented baseline")
+        let moved = PanoramaBoard(id: "a", name: "行业", change: -0.25, turnover: 1, category: 0)
+        try expect(PanoramaComparison.changes([moved], since: old).first?.1 == -1.5, "percentage points")
         let state = AppState()
         state.panorama.frames = panorama
         let board = state.intradayT
@@ -359,8 +368,14 @@ enum IntradayTBoardSelfTest {
             state.panorama.visible = true
             try render(state: state, scheme: .light, name: "panorama-replay.png") { view in
                 try capture(view, name: "panorama.png")
-                try click(in: view, x: 110, y: 157)
+                try click(in: view, x: 218, y: 256)
+                try capture(view, name: "panorama-leader.png")
+                try click(in: view, x: 92, y: 211)
+                try capture(view, name: "panorama-heat.png")
+                try click(in: view, x: 143, y: 211)
                 try capture(view, name: "panorama-rotation.png")
+                try click(in: view, x: 34, y: 211)
+                try click(in: view, x: 95, y: 557)
             }
             try render(state: state, scheme: .dark, name: "panorama-dark.png")
             state.panorama.visible = false
